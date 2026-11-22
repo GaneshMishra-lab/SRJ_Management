@@ -9,7 +9,9 @@
     "lint": "eslint",
     "db:which": "node db-use.js",
     "db:test": "node db-use.js test",
-    "db:prod": "node db-use.js prod"
+    "db:prod": "node db-use.js prod",
+    "db:demo": "node db-use.js demo",
+    "db:demo-seed": "node --env-file=.env.local db-demo-seed.js"
   },
   "dependencies": {
     "@neondatabase/serverless": "^1.1.0",

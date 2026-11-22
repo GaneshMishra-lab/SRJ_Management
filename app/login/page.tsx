@@ -2,6 +2,7 @@ import Link from "next/link";
 import { redirect } from "next/navigation";
 import { Gem } from "lucide-react";
 import { LoginForm } from "@/components/LoginForm";
+import { demoLogin } from "@/lib/demo";
 import { readSession } from "@/lib/session";
 
 export default async function LoginPage() {
@@ -21,6 +22,14 @@ export default async function LoginPage() {
         <div className="mt-8 rounded-2xl border border-line bg-card p-6 shadow-card">
           <LoginForm />
         </div>
+
+        {demoLogin && (
+          <div className="mt-4 rounded-2xl border border-line bg-card px-6 py-4 text-sm text-fg-2">
+            <p className="font-semibold text-fg">Demo login, view only</p>
+            <p className="mt-1">Username <code className="font-mono text-fg">{demoLogin.username}</code>, password <code className="font-mono text-fg">{demoLogin.password}</code></p>
+            <p className="mt-1 text-fg-3">The books here are made up, and nothing can be saved.</p>
+          </div>
+        )}
       </div>
     </div>
   );

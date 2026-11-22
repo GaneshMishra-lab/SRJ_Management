@@ -1,3 +1,4 @@
+import { DEMO_MESSAGE, isDemo } from "@/lib/demo";
 import { istDate, istTime } from "@/lib/format";
 
 export type FormState ={ error?: string; success?: string } | undefined;
@@ -7,6 +8,8 @@ export class UserError extends Error {}
 
 export function fail(error: unknown, fallback: string): FormState {
   if (error instanceof UserError) return { error: error.message };
+  // On the demo the database refuses every write; that is expected, not a fault to log.
+  if (isDemo) return { error: DEMO_MESSAGE };
   console.error(fallback, error);
   return { error: fallback };
 }

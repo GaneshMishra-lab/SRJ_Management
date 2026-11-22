@@ -7,6 +7,7 @@ import { cookies } from "next/headers";
 import { db } from "@/db";
 import { daybookHead, daybookRule, daybookSettings } from "@/db/schema/daybook";
 import { getCurrentUser, logAudit } from "@/lib/dal";
+import { isDemo } from "@/lib/demo";
 import { labelsFor, readLang } from "@/lib/daybook/i18n";
 import { KINDS } from "@/lib/daybook/kinds";
 import { fail, FormState, isUuid, text, UserError } from "@/lib/form";
@@ -123,7 +124,7 @@ export async function addHead(_prev: FormState, formData: FormData): Promise<For
 // Moves a head one place up or down its side of the page.
 export async function moveHead(id: string, by: -1 | 1) {
   await getCurrentUser();
-  if (!isUuid(id)) return;
+  if (isDemo || !isUuid(id)) return;
 
   await db.transaction(async (tx) => {
     const [head] = await tx.select().from(daybookHead).where(eq(daybookHead.id, id));

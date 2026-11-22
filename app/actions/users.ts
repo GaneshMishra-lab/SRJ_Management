@@ -6,11 +6,13 @@ import { revalidatePath } from "next/cache";
 import { db } from "@/db";
 import { entity, users } from "@/db/schema/entities";
 import { logAudit, requireOwner } from "@/lib/dal";
+import { DEMO_MESSAGE, isDemo } from "@/lib/demo";
 
 export type StaffFormState = { error?: string; success?: string } | undefined;
 
 export async function createStaffUser(_prev: StaffFormState, formData: FormData): Promise<StaffFormState> {
   const owner = await requireOwner();
+  if (isDemo) return { error: DEMO_MESSAGE };
 
   const name = String(formData.get("name") ?? "").trim();
   const username = String(formData.get("username") ?? "").trim().toLowerCase();
@@ -54,7 +56,7 @@ export async function createStaffUser(_prev: StaffFormState, formData: FormData)
 
 export async function setUserActive(userId: number, isActive: boolean) {
   const owner = await requireOwner();
-  if (userId === owner.id) return;
+  if (isDemo || userId === owner.id) return;
 
   const [updated] = await db.update(users)
     .set({ isActive })

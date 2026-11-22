@@ -2,6 +2,7 @@ import { cookies } from "next/headers";
 import { Sidebar } from "@/components/Sidebar";
 import { dbTarget } from "@/db";
 import { getCurrentUser } from "@/lib/dal";
+import { isDemo } from "@/lib/demo";
 import { dueReminders } from "@/lib/reminders";
 import { readTheme } from "@/lib/theme";
 
@@ -22,6 +23,11 @@ export default async function AppLayout({
       {dbTarget === "test" && (
         <div role="status" className="shrink-0 bg-warn px-4 py-1.5 text-center text-[13px] font-semibold text-white print:hidden">
           Test database: nothing entered here reaches the shop&apos;s real books.
+        </div>
+      )}
+      {isDemo && (
+        <div role="status" className="shrink-0 bg-accent px-4 py-1.5 text-center text-[13px] font-semibold text-white print:hidden">
+          Demo with made-up data: look around freely, nothing can be saved.
         </div>
       )}
       {/* On paper the page is not a scrolling window: the whole of it prints, without the sidebar. */}

@@ -1,19 +1,22 @@
-// Switches the app, the db-*.js scripts and drizzle between the production database and the
-// test branch, by pointing DATABASE_URL in .env.local at one of the two kept beside it:
+// Switches the app, the db-*.js scripts and drizzle between the production database, the
+// test branch and the demo branch, by pointing DATABASE_URL in .env.local at one of those kept beside it:
 //   DATABASE_URL_PROD   the shop's real books
 //   DATABASE_URL_TEST   the Neon branch "test", a copy to try things on
+//   DATABASE_URL_DEMO   the Neon branch "demo", the made-up books of the public demo site
 //
 //   npm run db:which    which one is in use
 //   npm run db:test     use the test branch
 //   npm run db:prod     use production
+//   npm run db:demo     use the demo branch, to run a migration on it too
 //
 // Only the DATABASE_URL line is rewritten; connection strings are never printed.
 import { readFileSync, writeFileSync } from 'node:fs';
 
 const FILE = '.env.local';
 const target = process.argv[2];
-if (target && target !== 'test' && target !== 'prod') {
-  console.error('Usage: node db-use.js [test|prod]');
+const TARGETS = ['test', 'prod', 'demo'];
+if (target && !TARGETS.includes(target)) {
+  console.error('Usage: node db-use.js [test|prod|demo]');
   process.exit(1);
 }
 
@@ -27,14 +30,15 @@ const valueOf = (key) => {
 const current = valueOf('DATABASE_URL');
 const prod = valueOf('DATABASE_URL_PROD');
 const test = valueOf('DATABASE_URL_TEST');
-const nameOf = (url) => (url && url === test ? 'test' : url && url === prod ? 'prod' : 'neither (DATABASE_URL matches no saved one)');
+const saved = { test, prod, demo: valueOf('DATABASE_URL_DEMO') };
+const nameOf = (url) => TARGETS.find((name) => url && url === saved[name]) ?? 'none (DATABASE_URL matches no saved one)';
 
 if (!target) {
   console.log(`In use: ${nameOf(current)}`);
   process.exit(0);
 }
 
-const url = target === 'test' ? test : prod;
+const url = saved[target];
 if (!url) {
   console.error(`${FILE} has no DATABASE_URL_${target.toUpperCase()}. Add it, then run this again.`);
   process.exit(1);
@@ -44,8 +48,8 @@ if (url === current) {
   process.exit(0);
 }
 // A DATABASE_URL that is neither saved one would be lost by switching; keep it rather than guess.
-if (current && current !== prod && current !== test) {
-  console.error(`DATABASE_URL in ${FILE} matches neither DATABASE_URL_PROD nor DATABASE_URL_TEST. Save it as one of them first.`);
+if (current && !TARGETS.some((name) => current === saved[name])) {
+  console.error(`DATABASE_URL in ${FILE} matches none of DATABASE_URL_PROD, _TEST and _DEMO. Save it as one of them first.`);
   process.exit(1);
 }
 
