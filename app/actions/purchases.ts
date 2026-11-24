@@ -1,19 +1,22 @@
 "use server";
 
 import { db } from "@/db";
-import { bill, itemOrder, itemPurchased, itemType, billPayment, langdiLedger } from "@/db/schema/sales";
+import { bill, itemOrder, itemPurchased, itemStock, itemType, billPayment, langdiLedger, looseStockLedger, supplierFineEntry } from "@/db/schema/sales";
+import { loanEntry } from "@/db/schema/finance";
 import { entity } from "@/db/schema/entities";
 import { and, eq, inArray, sql } from "drizzle-orm";
 import { revalidatePath } from "next/cache";
 import { convertStandard, Standard } from "@/lib/standards";
 import { Tx } from "@/lib/entities";
 import { isBullionStandard, isStandard, langdiToFine, purityCutOf, recordMetal } from "@/lib/metal";
-import { getCurrentUser, logAudit } from "@/lib/dal";
+import { getCurrentUser, logAudit, requireOwner } from "@/lib/dal";
 import { parseDue } from "@/lib/due";
-import { parseDbDate } from "@/lib/format";
+import { dateOnly, grams, inr, istDate, istTime, parseDbDate } from "@/lib/format";
 import { entryDate, fail, FormState, isUuid, num, text, UserError } from "@/lib/form";
-import { isCashMode, locationFor, recordCash } from "@/lib/ledger";
+import { eraseCash, isCashMode, locationFor, recordCash, rewriteCash } from "@/lib/ledger";
 import { round2, round3 } from "@/lib/pricing";
+import { billFigures, lineFigures, MILLIGRAM, PAISA, type BillPosition } from "@/lib/purchase-calc";
+import { billStandard, fineHeld, loanAccountFor, loanBalance, lockBill, refreshBill, tiedToSupplier } from "@/lib/purchase-bill";
 
 export async function createSupplier(name: string, contact?: string) {
   const user = await getCurrentUser();
@@ -24,7 +27,7 @@ export async function createSupplier(name: string, contact?: string) {
       contact,
     }).returning();
     await logAudit(db, user.id, { tableName: "entity", recordId: newSupplier.id, action: "insert", newValues: newSupplier });
-    
+
     revalidatePath("/purchases/new");
     return { success: true, data: newSupplier };
   } catch (error) {
@@ -45,7 +48,7 @@ export async function createItemType(name: string, metal: string, loose = false,
       counted: loose && counted,
     }).returning();
     await logAudit(db, user.id, { tableName: "item_type", recordId: newItemType.id, action: "insert", newValues: newItemType });
-    
+
     revalidatePath("/inventory");
     revalidatePath("/purchases/new");
     return { success: true, data: newItemType };
@@ -55,24 +58,25 @@ export async function createItemType(name: string, metal: string, loose = false,
   }
 }
 
-
-// Type definitions for the payload
+// A bill as the form sends it. The fine, labour and amounts are worked out here again from the
+// items (lib/purchase-calc), never taken from the form.
 export type PurchasePayload = {
   date?: string; // the bill's own day (YYYY-MM-DD) when it is entered later; today if left out
   time?: string; // the time on that day (HH:MM); the time now if left out
   supplierId: string;
   metal: string;
   standard: Standard;
-  rate: number;
-  billAmt: number;
-  fine: number;
-  paidAmt: number;
+  rate: number | null; // null while the rate is not fixed yet
+  // Rupees on the whole bill: minus for a round-off or discount the supplier allows, plus for a charge.
+  adjustment?: number;
+  paidAmt: number; // paid along with the bill, in rupees
   mode: string;
   // The supplier's credit on what is left unpaid: a number of days from the bill's day, or the
-  // due date itself. Both empty when no date was agreed.
+  // due date itself. Both empty when no date was agreed. Not used by an edit.
   creditDays?: string;
   dueDate?: string;
   items: Array<{
+    id?: string; // an item already on the bill, when it is edited
     itemTypeId: string;
     grossWeight: number;
     netWeight: number;
@@ -80,96 +84,366 @@ export type PurchasePayload = {
     wastage: number;
     making: number;
     extraCharges: number;
-    amt: number;
     orderId?: string;
   }>;
 };
 
+function revalidatePurchases(billId?: string) {
+  revalidatePath("/purchases");
+  if (billId) revalidatePath(`/purchases/${billId}`);
+  revalidatePath("/inventory");
+  revalidatePath("/orders");
+  revalidatePath("/dashboard");
+  revalidatePath("/ledgers");
+  revalidatePath("/daybook");
+  revalidatePath("/loans");
+  revalidatePath("/loans/[kind]/[id]", "page");
+  revalidatePath("/parties");
+  revalidatePath("/metal");
+}
+
+// The bill's figures from a payload, after checking what the form cannot be trusted with. An edit
+// checks the payment with the bill itself: money already paid may be more than the corrected bill.
+function parsePurchase(payload: PurchasePayload, editing = false) {
+  if (!isUuid(payload.supplierId)) throw new UserError("Choose a supplier.");
+  if (payload.metal !== "Gold" && payload.metal !== "Silver") throw new UserError("Choose gold or silver.");
+  if (!isStandard(payload.standard)) throw new UserError("Choose the bill's standard.");
+  const rate = payload.rate && payload.rate > 0 ? round2(payload.rate) : null;
+  if (payload.rate !== null && payload.rate !== undefined && payload.rate < 0) throw new UserError("The rate cannot be below zero.");
+  const paidAmt = round2(payload.paidAmt || 0);
+  if (paidAmt < 0) throw new UserError("The amount paid cannot be below zero.");
+  if (paidAmt > 0 && !isCashMode(payload.mode)) throw new UserError("Choose how the supplier was paid.");
+  if (payload.items.length === 0) throw new UserError("Add at least one item.");
+  const items = payload.items.map((item) => ({
+    ...item,
+    grossWeight: round3(item.grossWeight || 0),
+    netWeight: round3(item.netWeight || item.grossWeight || 0),
+    melting: round3(item.melting || 0),
+    wastage: round3(item.wastage || 0),
+    making: round2(item.making || 0),
+    extraCharges: round2(item.extraCharges || 0),
+  }));
+  for (const item of items) {
+    if (item.grossWeight <= 0 || item.netWeight > item.grossWeight) throw new UserError("Enter each item's gross weight; net weight cannot be more than gross.");
+    if (item.melting <= 0 || item.melting > 100) throw new UserError("Melting must be between 0 and 100.");
+    if (item.wastage < 0 || item.making < 0 || item.extraCharges < 0) throw new UserError("Wastage, making and extra charges cannot be below zero.");
+  }
+  const adjustment = round2(payload.adjustment || 0);
+  const figures = billFigures(items, payload.standard, rate, adjustment);
+  // A discount can come off the rupees of the bill, never more. Without a rate those are only the
+  // making and extra charges: the fine is owed in grams.
+  if (!rate && figures.charges < -PAISA) throw new UserError(`With no rate fixed, the adjustment can take off at most the making and extra charges (${inr(figures.labour)}).`);
+  if (rate && figures.billAmt < -PAISA) throw new UserError("The adjustment takes off more than the bill comes to.");
+  if (!editing) checkPaidWithBill(paidAmt, rate, figures);
+  return { ...payload, rate, adjustment, paidAmt, items, figures };
+}
+
+// Without a rate, only the charges can be paid in rupees; with one, no more than the bill.
+function checkPaidWithBill(paidAmt: number, rate: number | null, figures: ReturnType<typeof billFigures>) {
+  const cap = rate ? figures.billAmt : figures.charges;
+  if (paidAmt > cap + PAISA) {
+    throw new UserError(rate
+      ? `That is more than the bill comes to (${inr(cap)}).`
+      : `With no rate fixed, only the making and extra charges${figures.charges !== figures.labour ? " with the adjustment" : ""} (${inr(cap)}) can be paid with the bill. Enter the rate to pay for the fine too.`);
+  }
+}
+
+async function checkTypes(tx: Tx, metal: string, items: { itemTypeId: string }[]) {
+  const types = await tx.select({ id: itemType.id, metal: itemType.metal }).from(itemType);
+  for (const item of items) {
+    if (!types.some((type) => type.id === item.itemTypeId && type.metal === metal)) {
+      throw new UserError(`Choose a ${metal.toLowerCase()} item type for every item.`);
+    }
+  }
+}
+
+// The ordered piece has arrived from the maker; or, taken off the bill, it has not after all.
+async function orderArrived(tx: Tx, orderId: string | null | undefined) {
+  if (!orderId) return;
+  await tx.update(itemOrder)
+    .set({ status: "at shop", updatedAt: new Date() })
+    .where(and(eq(itemOrder.id, orderId), inArray(itemOrder.status, ["order taken", "being made"])));
+}
+async function orderNotArrived(tx: Tx, orderId: string | null | undefined) {
+  if (!orderId) return;
+  const [still] = await tx.select({ id: itemPurchased.id }).from(itemPurchased).where(eq(itemPurchased.order, orderId));
+  if (still) return;
+  await tx.update(itemOrder)
+    .set({ status: "being made", updatedAt: new Date() })
+    .where(and(eq(itemOrder.id, orderId), eq(itemOrder.status, "at shop")));
+}
+
+const itemValues = (item: ReturnType<typeof parsePurchase>["items"][number], standard: Standard, rate: number | null) => ({
+  itemType: item.itemTypeId,
+  grossWeight: item.grossWeight,
+  netWeight: item.netWeight,
+  melting: item.melting,
+  wastage: item.wastage,
+  making: item.making,
+  extraCharges: item.extraCharges,
+  amt: lineFigures(item, standard, rate).amt,
+  order: item.orderId && isUuid(item.orderId) ? item.orderId : null,
+});
+
 export async function createPurchase(payload: PurchasePayload) {
   const user = await getCurrentUser();
   try {
+    const p = parsePurchase(payload);
     // The bill, the pieces received and any payment made with it all carry the bill's own date.
-    const date = entryDate(payload.date, payload.time);
-    // A bill paid in full on the spot has nothing left to fall due.
-    const dueDate = payload.paidAmt < payload.billAmt ? parseDue(payload.dueDate, payload.creditDays, date) : null;
+    const date = entryDate(p.date, p.time);
     await db.transaction(async (tx) => {
-      // 1. Create the Bill
+      await checkTypes(tx, p.metal, p.items);
+      const owes = p.figures.billAmt > p.paidAmt + PAISA || (!p.rate && p.figures.fine > MILLIGRAM);
+      const dueDate = owes ? parseDue(p.dueDate, p.creditDays, date) : null;
       const [newBill] = await tx.insert(bill).values({
-        supplier: payload.supplierId,
+        supplier: p.supplierId,
         date,
-        metal: payload.metal,
-        standard: payload.standard,
-        rate: payload.rate,
-        billAmt: payload.billAmt,
-        fine: payload.fine,
-        paidAmt: payload.paidAmt,
+        metal: p.metal,
+        standard: p.standard,
+        rate: p.rate,
+        fine: p.figures.fine,
+        labour: p.figures.labour,
+        adjustment: p.adjustment || null,
+        finePaid: 0,
+        billAmt: p.figures.billAmt,
+        paidAmt: 0,
         dueDate,
       }).returning();
-      await logAudit(tx, user.id, {
-        tableName: "bill",
-        recordId: newBill.id,
-        action: "insert",
-        newValues: { ...newBill, items: payload.items },
-      });
 
-      // 2. Create Bill Payment if there is an upfront payment
-      if (payload.paidAmt > 0) {
-        const [newPayment] = await tx.insert(billPayment).values({
-          bill: newBill.id,
-          date,
-          amt: payload.paidAmt,
-          mode: payload.mode,
+      if (p.paidAmt > 0) {
+        // Written in the same moment as the bill, which is how it is known later as paid with it.
+        const [payment] = await tx.insert(billPayment).values({
+          bill: newBill.id, date, amt: p.paidAmt, mode: p.mode, createdAt: newBill.createdAt,
         }).returning();
-
-        // 3. Create Cash Ledger OUT entry
         await recordCash(tx, {
-          direction: 'out',
-          amt: payload.paidAmt,
-          location: payload.mode === 'cash' ? 'vault' : 'account',
-          sourceTable: 'bill_payment',
-          sourceId: newPayment.id,
-          desc: 'Payment to supplier on purchase bill',
-          date,
+          direction: "out", amt: p.paidAmt, location: locationFor(p.mode as "cash" | "online"),
+          sourceTable: "bill_payment", sourceId: payment.id, desc: "Payment to supplier on purchase bill", date,
         });
       }
 
-      // 4. Create the purchased items. They enter stock later, when each one is labelled.
-      const types = await tx.select({ id: itemType.id, metal: itemType.metal }).from(itemType);
-      for (const item of payload.items) {
-        if (!types.some((type) => type.id === item.itemTypeId && type.metal === payload.metal)) {
-          throw new UserError("Choose an item type for every item.");
-        }
+      // The purchased items. They enter stock later, when each one is labelled. A millisecond apart,
+      // so that the bill lists them in the order they were entered.
+      for (const [index, item] of p.items.entries()) {
         const [newItem] = await tx.insert(itemPurchased).values({
-          bill: newBill.id,
-          itemType: item.itemTypeId,
-          grossWeight: item.grossWeight,
-          netWeight: item.netWeight,
-          melting: item.melting,
-          wastage: item.wastage,
-          making: item.making,
-          extraCharges: item.extraCharges,
-          amt: item.amt,
-          order: item.orderId && isUuid(item.orderId) ? item.orderId : null,
+          bill: newBill.id, ...itemValues(item, p.standard, p.rate), createdAt: new Date(newBill.createdAt.getTime() + index),
         }).returning();
-        if (newItem.order) {
-          // The ordered piece has arrived from the maker.
-          await tx.update(itemOrder)
-            .set({ status: "at shop", updatedAt: new Date() })
-            .where(and(eq(itemOrder.id, newItem.order), inArray(itemOrder.status, ["order taken", "being made"])));
-        }
+        await orderArrived(tx, newItem.order);
       }
+      const { row } = await refreshBill(tx, newBill.id);
+      await logAudit(tx, user.id, { tableName: "bill", recordId: newBill.id, action: "insert", newValues: { ...row, items: p.items, paidAmt: p.paidAmt, mode: p.mode } });
     });
 
-    revalidatePath("/purchases");
-    revalidatePath("/inventory");
-    revalidatePath("/orders");
-    revalidatePath("/dashboard");
-    revalidatePath("/ledgers");
-    revalidatePath("/daybook");
-    
+    revalidatePurchases();
     return { success: true };
   } catch (error) {
     return { success: false, error: fail(error, "Failed to create purchase record.")?.error };
+  }
+}
+
+// The bill's items that are already in the shop: labelled pieces, or weight added to loose stock.
+async function labelledItems(tx: Tx, ids: string[]) {
+  if (ids.length === 0) return new Set<string>();
+  const pieces = await tx.select({ id: itemStock.item }).from(itemStock).where(inArray(itemStock.item, ids));
+  const loose = await tx.select({ id: looseStockLedger.sourceId }).from(looseStockLedger)
+    .where(and(eq(looseStockLedger.sourceTable, "item_purchased"), inArray(looseStockLedger.sourceId, ids)));
+  return new Set([...pieces, ...loose].map((row) => row.id).filter((id): id is string => Boolean(id)));
+}
+
+// The cash or online payment written along with the bill, if there is one.
+async function paymentWithBill(tx: Tx, row: typeof bill.$inferSelect) {
+  const [payment] = await tx.select().from(billPayment).where(and(
+    eq(billPayment.bill, row.id),
+    inArray(billPayment.mode, ["cash", "online"]),
+    sql`date_trunc('milliseconds', ${billPayment.createdAt}) = (select date_trunc('milliseconds', b.created_at) from bill b where b.id = ${row.id})`,
+  ));
+  return payment ?? null;
+}
+
+// After a bill has been corrected to less than was already given: fine beyond it is held by the
+// supplier for the shop, and rupees beyond it go to the supplier's loan account. Nothing moves in
+// the cash book or the metal stock; the bill shows both as lines of its own.
+async function moveExcess(tx: Tx, userId: number,billId: string, position: BillPosition, row: typeof bill.$inferSelect) {
+  const standard = billStandard(row);
+  const date = new Date().toISOString();
+  const moved: string[] = [];
+  if (position.finePaid - position.fine > MILLIGRAM) {
+    const excess = round3(position.finePaid - position.fine);
+    const [payment] = await tx.insert(billPayment).values({
+      bill: billId, date, mode: "fine_to_balance", fineWeight: excess, standard, fineCredit: -excess,
+    }).returning();
+    await tx.insert(supplierFineEntry).values({
+      date, supplier: row.supplier!, metal: row.metal ?? "Gold", standard, type: "owed", weight: excess, mode: "edit",
+      billPayment: payment.id, note: `Corrected purchase bill of ${dateOnly(row.date)}`,
+    });
+    moved.push(`${grams(excess)} fine is now held by the supplier for the shop`);
+    ({ position } = await refreshBill(tx, billId));
+  }
+  if (position.rupeesDue < -PAISA) {
+    const excess = round2(-position.rupeesDue);
+    const [payment] = await tx.insert(billPayment).values({ bill: billId, date, mode: "to_loan", amt: -excess }).returning();
+    const account = await loanAccountFor(tx, row.supplier!);
+    await tx.insert(loanEntry).values({
+      loan: account, date, type: "given", amt: excess, mode: "purchase_excess", billPayment: payment.id,
+      note: `Paid beyond corrected purchase bill of ${dateOnly(row.date)}`,
+    });
+    moved.push(`${inr(excess)} has gone to the supplier's loan account`);
+    await refreshBill(tx, billId);
+  }
+  if (moved.length > 0) await logAudit(tx, userId, { tableName: "bill", recordId: billId, action: "update", newValues: { excessMoved: moved } });
+  return moved;
+}
+
+// Correct a bill in place, as if it had been entered right the first time. While none of its
+// items is in the shop, anything on it may change. Once one is, that item stays on the bill with
+// its type and weights; its melting, wastage, making and extra charges may still change, and the
+// supplier and metal stay as they are. The payment made with the bill may change too (and with
+// it that day's cash book); payments made later stay as they were. Owner only.
+export async function editPurchase(billId: string, payload: PurchasePayload, reason: string) {
+  const owner = await requireOwner();
+  let moved: string[] = [];
+  try {
+    if (!isUuid(billId)) throw new UserError("Bill not found.");
+    if (!reason.trim()) throw new UserError("Write what was wrong with the bill.");
+    const p = parsePurchase(payload, true);
+
+    await db.transaction(async (tx) => {
+      const { row: was, position: wasAt } = await lockBill(tx, billId);
+      const oldItems = await tx.select().from(itemPurchased).where(eq(itemPurchased.bill, billId)).for("update");
+      const inShop = await labelledItems(tx, oldItems.map((item) => item.id));
+      const names = new Map((await tx.select({ id: itemType.id, name: itemType.name }).from(itemType)).map((type) => [type.id, type.name]));
+
+      if (inShop.size > 0 && p.supplierId !== was.supplier) throw new UserError("Some items of this bill are already in stock, so its supplier cannot change.");
+      if (inShop.size > 0 && p.metal !== was.metal) throw new UserError("Some items of this bill are already in stock, so its metal cannot change.");
+      if (p.supplierId !== was.supplier && await tiedToSupplier(tx, billId)) {
+        throw new UserError("This bill has money or fine set against the supplier's own accounts, so its supplier cannot change.");
+      }
+      await checkTypes(tx, p.metal, p.items);
+
+      const sent = new Map(p.items.filter((item) => item.id).map((item) => [item.id!, item]));
+      for (const id of sent.keys()) {
+        if (!oldItems.some((item) => item.id === id)) throw new UserError("An item of the form is not on this bill. Reload the page.");
+      }
+      for (const item of oldItems) {
+        if (!inShop.has(item.id)) continue;
+        const next = sent.get(item.id);
+        const name = names.get(item.itemType ?? "") ?? "An item";
+        if (!next) throw new UserError(`${name} of ${grams(item.netWeight)} is already in stock, so it cannot be taken off the bill.`);
+        if (next.itemTypeId !== item.itemType) throw new UserError(`${name} is already in stock, so its item type cannot change.`);
+        if (Math.abs(next.grossWeight - (item.grossWeight ?? 0)) > MILLIGRAM || Math.abs(next.netWeight - (item.netWeight || item.grossWeight || 0)) > MILLIGRAM) {
+          throw new UserError(`${name} is already in stock, so its weight cannot change.`);
+        }
+      }
+
+      // The day and time as they were shown: left alone, the bill keeps its exact moment.
+      const wasAtDate = parseDbDate(was.date ?? was.createdAt);
+      const unchanged = p.date === istDate(wasAtDate) && (!p.time || p.time === istTime(wasAtDate).slice(0, 5));
+      const date = unchanged ? (was.date ?? was.createdAt.toISOString()) : entryDate(p.date, p.time);
+
+      // Rupees beyond the labour were paid for fine at the old rate; the bill cannot lose its rate after that.
+      if (wasAt.rate && !p.rate && wasAt.cash - (wasAt.labour) > PAISA) {
+        throw new UserError(`Rupees beyond the making and extra charges have been paid at ${inr(wasAt.rate)} a gram, so the bill needs a rate.`);
+      }
+
+      await tx.update(bill).set({
+        supplier: p.supplierId, date, metal: p.metal, standard: p.standard, rate: p.rate,
+        fine: p.figures.fine, labour: p.figures.labour, adjustment: p.adjustment || null, updatedAt: new Date(),
+      }).where(eq(bill.id, billId));
+
+      for (const item of oldItems) {
+        const next = sent.get(item.id);
+        if (!next) {
+          await tx.delete(itemPurchased).where(eq(itemPurchased.id, item.id));
+          await orderNotArrived(tx, item.order);
+          continue;
+        }
+        const values = itemValues(next, p.standard, p.rate);
+        // An item already in stock keeps its order link.
+        if (inShop.has(item.id)) values.order = item.order;
+        await tx.update(itemPurchased).set({ ...values, updatedAt: new Date() }).where(eq(itemPurchased.id, item.id));
+        if (values.order !== item.order) {
+          await orderNotArrived(tx, item.order);
+          await orderArrived(tx, values.order);
+        }
+      }
+      // Items added now go after those already on the bill, in the order entered.
+      for (const [index, item] of p.items.filter((item) => !item.id).entries()) {
+        const [added] = await tx.insert(itemPurchased).values({
+          bill: billId, ...itemValues(item, p.standard, p.rate), createdAt: new Date(Date.now() + index),
+        }).returning();
+        await orderArrived(tx, added.order);
+      }
+
+      // The payment made with the bill: its amount, mode and day follow the bill, and so does its cash book line.
+      // Left as it was, it may be more than the corrected bill (the rest goes to the supplier's
+      // loan account below); raised, it may not.
+      const first = await paymentWithBill(tx, was);
+      if (p.paidAmt > (first?.amt ?? 0) + PAISA) checkPaidWithBill(p.paidAmt, p.rate, p.figures);
+      if (first && p.paidAmt <= 0) {
+        await tx.delete(billPayment).where(eq(billPayment.id, first.id));
+        await eraseCash(tx, "bill_payment", first.id);
+      } else if (first) {
+        const mode = p.mode as "cash" | "online";
+        await tx.update(billPayment).set({ amt: p.paidAmt, mode, date, updatedAt: new Date() }).where(eq(billPayment.id, first.id));
+        await rewriteCash(tx, "bill_payment", first.id, { amt: p.paidAmt, location: locationFor(mode), date });
+      } else if (p.paidAmt > 0) {
+        const mode = p.mode as "cash" | "online";
+        const [payment] = await tx.insert(billPayment).values({ bill: billId, date, amt: p.paidAmt, mode, createdAt: was.createdAt }).returning();
+        await recordCash(tx, {
+          direction: "out", amt: p.paidAmt, location: locationFor(mode),
+          sourceTable: "bill_payment", sourceId: payment.id, desc: "Payment to supplier on purchase bill", date,
+        });
+      }
+
+      const { row, position } = await refreshBill(tx, billId);
+      moved = await moveExcess(tx, owner.id, billId, position, row);
+
+      await logAudit(tx, owner.id, {
+        tableName: "bill",
+        recordId: billId,
+        action: "update",
+        oldValues: { ...was, items: oldItems, paidWithBill: first },
+        newValues: { ...row, items: p.items, paidWithBill: { amt: p.paidAmt, mode: p.mode }, edited: reason.trim() },
+      });
+    });
+
+    revalidatePurchases(billId);
+    return { success: true as const, id: billId, moved };
+  } catch (error) {
+    return { success: false as const, error: fail(error, "Could not save the corrected bill.")?.error };
+  }
+}
+
+// --- Payments made later, from the bill's page (or the day book). ---
+
+// A payment in rupees. Rupees go to the making and extra charges first. Beyond them they pay for
+// fine, which needs the rate: if the bill has none yet, the rate entered with the payment fixes it.
+async function readyForRupees(tx: Tx, billId: string, amt: number, formData: FormData) {
+  let { row, position } = await lockBill(tx, billId);
+  if (position.ratePending && amt > position.labourLeft + PAISA) {
+    const rate = round2(num(formData, "rate"));
+    if (rate <= 0) {
+      throw new UserError(position.labourLeft > PAISA
+        ? `Only ${inr(position.labourLeft)} of making and extra charges can be paid before the rate is fixed. Enter the rate to pay for the fine.`
+        : "Only the fine is left to pay. Enter the rate to pay for it in rupees, or pay it in fine.");
+    }
+    await tx.update(bill).set({ rate, updatedAt: new Date() }).where(eq(bill.id, billId));
+    ({ row, position } = await refreshBill(tx, billId));
+    await repriceItems(tx, row);
+  }
+  if (amt > position.rupeesDue + PAISA) throw new UserError(`That is more than what is due on this bill (${inr(position.rupeesDue)}).`);
+  return { row, position };
+}
+
+// Each item's amount at the bill's rate, once a rate is fixed.
+async function repriceItems(tx: Tx, row: typeof bill.$inferSelect) {
+  const items = await tx.select().from(itemPurchased).where(eq(itemPurchased.bill, row.id));
+  const standard = billStandard(row);
+  for (const item of items) {
+    const amt = lineFigures({
+      grossWeight: item.grossWeight ?? 0, netWeight: item.netWeight ?? 0, melting: item.melting ?? 0,
+      wastage: item.wastage ?? 0, making: item.making ?? 0, extraCharges: item.extraCharges ?? 0,
+    }, standard, row.rate).amt;
+    await tx.update(itemPurchased).set({ amt }).where(eq(itemPurchased.id, item.id));
   }
 }
 
@@ -185,22 +459,8 @@ export async function addBillPayment(billId: string, _prev: FormState, formData:
   try {
     const date = entryDate(formData);
     await db.transaction(async (tx) => {
-      // Only succeeds while the payment fits in what is still due.
-      const [updated] = await tx.update(bill)
-        .set({ paidAmt: sql`coalesce(${bill.paidAmt}, 0) + ${amt}`, updatedAt: new Date() })
-        .where(and(
-          eq(bill.id, billId),
-          sql`coalesce(${bill.paidAmt}, 0) + ${amt} <= coalesce(${bill.billAmt}, 0)`,
-        ))
-        .returning();
-      if (!updated) throw new UserError("That is more than what is due on this bill.");
-
-      const [payment] = await tx.insert(billPayment).values({
-        bill: billId,
-        date,
-        amt,
-        mode,
-      }).returning();
+      const { row } = await readyForRupees(tx, billId, amt, formData);
+      const [payment] = await tx.insert(billPayment).values({ bill: billId, date, amt, mode }).returning();
       await recordCash(tx, {
         direction: "out",
         amt,
@@ -210,18 +470,48 @@ export async function addBillPayment(billId: string, _prev: FormState, formData:
         desc: "Payment to supplier on purchase bill",
         date,
       });
-      await logAudit(tx, user.id, { tableName: "bill_payment", recordId: payment.id, action: "insert", newValues: payment });
+      await refreshBill(tx, billId);
+      await logAudit(tx, user.id, { tableName: "bill_payment", recordId: payment.id, action: "insert", newValues: { ...payment, rate: row.rate } });
     });
   } catch (error) {
     return fail(error, "Could not record the payment.");
   }
 
-  revalidatePath("/purchases");
-  revalidatePath(`/purchases/${billId}`);
-  revalidatePath("/ledgers");
-  revalidatePath("/daybook");
-  revalidatePath("/dashboard");
+  revalidatePurchases(billId);
   return { success: "Payment recorded." };
+}
+
+// Spend what the supplier owes the shop in rupees (their loan account) on one of their bills. No cash moves.
+export async function payBillFromLoan(billId: string, _prev: FormState, formData: FormData): Promise<FormState> {
+  const user = await getCurrentUser();
+  const amt = round2(num(formData, "amt"));
+  if (!isUuid(billId)) return { error: "Bill not found." };
+  if (amt <= 0) return { error: "Enter an amount above zero." };
+
+  try {
+    const date = entryDate(formData);
+    await db.transaction(async (tx) => {
+      const { row } = await readyForRupees(tx, billId, amt, formData);
+      if (!row.supplier) throw new UserError("This bill has no supplier.");
+      const account = await loanAccountFor(tx, row.supplier);
+      // Lock the account's lines so two payments cannot both fit in one balance.
+      await tx.select({ id: loanEntry.id }).from(loanEntry).where(eq(loanEntry.loan, account)).for("update");
+      const { balance } = await loanBalance(tx, row.supplier);
+      if (amt > balance + PAISA) throw new UserError(`The supplier owes the shop only ${inr(balance)}.`);
+      const [payment] = await tx.insert(billPayment).values({ bill: billId, date, amt, mode: "loan" }).returning();
+      const [entry] = await tx.insert(loanEntry).values({
+        loan: account, date, type: "repayment", amt, mode: "purchase", billPayment: payment.id,
+        note: `Used on purchase bill of ${dateOnly(row.date)}`,
+      }).returning();
+      await refreshBill(tx, billId);
+      await logAudit(tx, user.id, { tableName: "bill_payment", recordId: payment.id, action: "insert", newValues: { ...payment, loanEntry: entry.id } });
+    });
+  } catch (error) {
+    return fail(error, "Could not use the supplier's loan money.");
+  }
+
+  revalidatePurchases(billId);
+  return { success: "Paid out of the supplier's loan account." };
 }
 
 // Set, change or clear the day a bill's credit runs out. Counted in days, it is from the bill's own day.
@@ -247,33 +537,31 @@ export async function setBillDueDate(billId: string, _prev: FormState, formData:
   return { success: "Due date saved." };
 }
 
-// Locks the bill and values metal handed over at the bill's own rate and standard.
-async function applyMetalPayment(tx: Tx, billId: string, fineInStandard: (standard: Standard) => number) {
-  const [row] = await tx.select().from(bill).where(eq(bill.id, billId)).for("update");
-  if (!row) throw new UserError("Bill not found.");
-  if (!row.rate) throw new UserError("This bill has no rate, so metal cannot be valued against it.");
-
-  const standard: Standard = row.standard && isStandard(row.standard) ? row.standard : "995";
-  const fine = fineInStandard(standard);
-  const due = round2((row.billAmt ?? 0) - (row.paidAmt ?? 0));
-  let amt = round2(fine * row.rate);
-  // Grams are kept to 3 places, so clearing a bill exactly in metal can overshoot by under a milligram's worth.
-  if (amt > due && amt - due <= row.rate * 0.001) amt = due;
-  if (amt <= 0) throw new UserError("Enter a weight above zero.");
-  if (amt > due) throw new UserError("That is more than what is due on this bill.");
-
-  await tx.update(bill).set({ paidAmt: round2((row.paidAmt ?? 0) + amt), updatedAt: new Date() }).where(eq(bill.id, billId));
-  return { row, standard, fine, amt };
+// Fine handed over against a bill, already in the bill's standard. It takes grams off the fine
+// owed; the rate does not come into it. Whatever is beyond what is owed (bullion cannot be cut to
+// the milligram) is held by the supplier for the shop.
+async function creditFine(tx: Tx, billId: string, fine: number, payment: Omit<typeof billPayment.$inferInsert, "bill" | "fineCredit">) {
+  const { row, position } = await lockBill(tx, billId);
+  if (position.gramsLeft <= MILLIGRAM) throw new UserError("No fine is owed on this bill; what is left is in rupees.");
+  if (fine <= MILLIGRAM) throw new UserError("Enter a weight above zero.");
+  const applied = round3(Math.min(fine, position.gramsLeft));
+  const excess = round3(fine - applied);
+  const [saved] = await tx.insert(billPayment).values({ ...payment, bill: billId, fineCredit: applied }).returning();
+  if (excess > MILLIGRAM) {
+    await tx.insert(supplierFineEntry).values({
+      date: payment.date, supplier: row.supplier!, metal: row.metal ?? "Gold", standard: billStandard(row), type: "owed", weight: excess,
+      mode: "excess", billPayment: saved.id, note: `Given beyond purchase bill of ${dateOnly(row.date)}`,
+    });
+  }
+  await refreshBill(tx, billId);
+  return { row, payment: saved, applied, excess };
 }
 
-function revalidateBill(billId: string) {
-  revalidatePath("/purchases");
-  revalidatePath(`/purchases/${billId}`);
-  revalidatePath("/metal");
-  revalidatePath("/dashboard");
-}
+const fineDone = (excess: number, what: string) => excess > MILLIGRAM
+  ? `${what} recorded. ${grams(excess)} more than the bill owed is held by the supplier for the shop.`
+  : `${what} recorded.`;
 
-// Pay a supplier in fine bullion. No cash moves; the metal ledger goes down.
+// Pay a supplier in fine bullion. No cash moves; the metal ledger goes down by all that was given.
 export async function addBillFinePayment(billId: string, _prev: FormState, formData: FormData): Promise<FormState> {
   const user = await getCurrentUser();
   const weight = round3(num(formData, "weight"));
@@ -282,25 +570,27 @@ export async function addBillFinePayment(billId: string, _prev: FormState, formD
   if (weight <= 0) return { error: "Enter the fine weight given." };
   if (!isBullionStandard(given)) return { error: "Choose the standard of the metal given." };
 
+  let excess = 0;
   try {
     const date = entryDate(formData);
     await db.transaction(async (tx) => {
-      const { row, amt } = await applyMetalPayment(tx, billId, (standard) => round3(convertStandard(weight, given, standard)));
-      const [payment] = await tx.insert(billPayment).values({
-        bill: billId, date, amt, mode: "fine", fineWeight: weight, standard: given,
-      }).returning();
+      const [current] = await tx.select({ standard: bill.standard }).from(bill).where(eq(bill.id, billId));
+      if (!current) throw new UserError("Bill not found.");
+      const fine = round3(convertStandard(weight, given, billStandard(current)));
+      const done = await creditFine(tx, billId, fine, { date, mode: "fine", fineWeight: weight, standard: given });
+      excess = done.excess;
       await recordMetal(tx, {
-        metal: row.metal ?? "Gold", standard: given, direction: "out", weight,
-        sourceTable: "bill_payment", sourceId: payment.id, desc: "Fine given to supplier against a bill", date,
+        metal: done.row.metal ?? "Gold", standard: given, direction: "out", weight,
+        sourceTable: "bill_payment", sourceId: done.payment.id, desc: "Fine given to supplier against a bill", date,
       });
-      await logAudit(tx, user.id, { tableName: "bill_payment", recordId: payment.id, action: "insert", newValues: payment });
+      await logAudit(tx, user.id, { tableName: "bill_payment", recordId: done.payment.id, action: "insert", newValues: { ...done.payment, excess } });
     });
   } catch (error) {
     return fail(error, "Could not record the fine payment.");
   }
 
-  revalidateBill(billId);
-  return { success: "Fine payment recorded." };
+  revalidatePurchases(billId);
+  return { success: fineDone(excess, "Fine payment") };
 }
 
 // Pay a supplier in langdi, valued as fine in the bill's standard.
@@ -318,24 +608,103 @@ export async function addBillLangdiPayment(billId: string, _prev: FormState, for
   const { cut } = cutOrError;
   const agreed = round3(testedPurity - cut);
 
+  let excess = 0;
   try {
     const date = entryDate(formData);
     await db.transaction(async (tx) => {
-      const { row, standard, fine, amt } = await applyMetalPayment(tx, billId, (std) => langdiToFine(weight, agreed, deduction, std));
-      const [payment] = await tx.insert(billPayment).values({
-        bill: billId, date, amt, mode: "langdi", fineWeight: fine, standard,
-      }).returning();
+      const [current] = await tx.select({ standard: bill.standard }).from(bill).where(eq(bill.id, billId));
+      if (!current) throw new UserError("Bill not found.");
+      const standard = billStandard(current);
+      const fine = langdiToFine(weight, agreed, deduction, standard);
+      const done = await creditFine(tx, billId, fine, { date, mode: "langdi", fineWeight: fine, standard });
+      excess = done.excess;
       await tx.insert(langdiLedger).values({
-        date, metal: row.metal ?? "Gold", direction: "out", weight, testedPurity, purityCut: cut || null,
+        date, metal: done.row.metal ?? "Gold", direction: "out", weight, testedPurity, purityCut: cut || null,
         refiningDeduction: deduction, fineWeight: fine, standard,
-        sourceTable: "bill_payment", sourceId: payment.id, entity: row.supplier, desc: "Given to supplier against a bill",
+        sourceTable: "bill_payment", sourceId: done.payment.id, entity: done.row.supplier, desc: "Given to supplier against a bill",
       });
-      await logAudit(tx, user.id, { tableName: "bill_payment", recordId: payment.id, action: "insert", newValues: { ...payment, langdiWeight: weight, testedPurity, purityCut: cut, deduction } });
+      await logAudit(tx, user.id, { tableName: "bill_payment", recordId: done.payment.id, action: "insert", newValues: { ...done.payment, langdiWeight: weight, testedPurity, purityCut: cut, deduction, excess } });
     });
   } catch (error) {
     return fail(error, "Could not record the langdi payment.");
   }
 
-  revalidateBill(billId);
-  return { success: "Langdi payment recorded." };
+  revalidatePurchases(billId);
+  return { success: fineDone(excess, "Langdi payment") };
+}
+
+// The fine one bucket of what a supplier holds for the shop, locked for the rest of the transaction.
+async function lockFineHeld(tx: Tx, supplier: string, metal: string, standard: string) {
+  await tx.select({ id: supplierFineEntry.id }).from(supplierFineEntry)
+    .where(and(eq(supplierFineEntry.supplier, supplier), eq(supplierFineEntry.metal, metal), eq(supplierFineEntry.standard, standard)))
+    .for("update");
+  const [held] = (await fineHeld(tx, supplier, metal)).filter((row) => row.standard === standard);
+  return held?.weight ?? 0;
+}
+
+// Spend fine the supplier holds for the shop on one of their bills. No metal moves.
+export async function payBillFromFineHeld(billId: string, _prev: FormState, formData: FormData): Promise<FormState> {
+  const user = await getCurrentUser();
+  const weight = round3(num(formData, "weight"));
+  const held = text(formData, "standard");
+  if (!isUuid(billId)) return { error: "Bill not found." };
+  if (weight <= 0) return { error: "Enter the fine to use." };
+  if (!isStandard(held)) return { error: "Choose which fine to use." };
+
+  try {
+    const date = entryDate(formData);
+    await db.transaction(async (tx) => {
+      const { row, position } = await lockBill(tx, billId);
+      if (!row.supplier) throw new UserError("This bill has no supplier.");
+      const has = await lockFineHeld(tx, row.supplier, row.metal ?? "Gold", held);
+      if (weight > has + MILLIGRAM) throw new UserError(`The supplier holds only ${grams(has)} of ${held} fine for the shop.`);
+      const fine = round3(convertStandard(weight, held, billStandard(row)));
+      if (fine > position.gramsLeft + MILLIGRAM) throw new UserError(`The bill owes only ${grams(position.gramsLeft)} fine.`);
+      const done = await creditFine(tx, billId, fine, { date, mode: "fine_balance", fineWeight: weight, standard: held });
+      await tx.insert(supplierFineEntry).values({
+        date, supplier: row.supplier, metal: row.metal ?? "Gold", standard: held, type: "settled", weight, mode: "bill",
+        billPayment: done.payment.id, note: `Used on purchase bill of ${dateOnly(row.date)}`,
+      });
+      await logAudit(tx, user.id, { tableName: "bill_payment", recordId: done.payment.id, action: "insert", newValues: done.payment });
+    });
+  } catch (error) {
+    return fail(error, "Could not use the fine the supplier holds.");
+  }
+
+  revalidatePurchases(billId);
+  return { success: "Paid out of the fine the supplier holds." };
+}
+
+// The supplier hands back fine they held for the shop: it comes into the metal stock.
+export async function takeBackFineHeld(supplierId: string, _prev: FormState, formData: FormData): Promise<FormState> {
+  const user = await getCurrentUser();
+  const weight = round3(num(formData, "weight"));
+  const [metal, standard] = text(formData, "held").split("|");
+  if (!isUuid(supplierId)) return { error: "Supplier not found." };
+  if (weight <= 0) return { error: "Enter the fine handed back." };
+  if ((metal !== "Gold" && metal !== "Silver") || !isStandard(standard ?? "")) return { error: "Choose which fine was handed back." };
+
+  try {
+    const date = entryDate(formData);
+    await db.transaction(async (tx) => {
+      const has = await lockFineHeld(tx, supplierId, metal, standard);
+      if (weight > has + MILLIGRAM) throw new UserError(`The supplier holds only ${grams(has)} of ${metal.toLowerCase()} ${standard} for the shop.`);
+      const [entry] = await tx.insert(supplierFineEntry).values({
+        date, supplier: supplierId, metal, standard, type: "settled", weight, mode: "returned", note: text(formData, "note") || null,
+      }).returning();
+      await recordMetal(tx, {
+        metal, standard, direction: "in", weight,
+        sourceTable: "supplier_fine_entry", sourceId: entry.id, desc: "Fine handed back by supplier", date,
+      });
+      await logAudit(tx, user.id, { tableName: "supplier_fine_entry", recordId: entry.id, action: "insert", newValues: entry });
+    });
+  } catch (error) {
+    return fail(error, "Could not record the fine handed back.");
+  }
+
+  revalidatePath(`/parties/${supplierId}`);
+  revalidatePath("/parties");
+  revalidatePath("/metal");
+  revalidatePath("/dashboard");
+  return { success: "Fine taken back into stock." };
 }

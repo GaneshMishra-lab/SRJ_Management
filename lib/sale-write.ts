@@ -1,7 +1,7 @@
 import "server-only";
 import { and, eq, inArray, isNull, ne, notInArray, or, sql } from "drizzle-orm";
 import type { PgColumn } from "drizzle-orm/pg-core";
-import { entity } from "@/db/schema/entities";
+import { entity, miscItem } from "@/db/schema/entities";
 import { bc, lendEntry, loanEntry } from "@/db/schema/finance";
 import { cashLedger } from "@/db/schema/ledger";
 import {
@@ -12,6 +12,7 @@ import {
   itemSale,
   itemSaleBill,
   itemSaleDetails,
+  itemSaleMisc,
   itemStock,
   itemType,
   looseStockLedger,
@@ -26,6 +27,7 @@ import { inr, parseDbDate } from "@/lib/format";
 import { isCashMode, locationFor, recordCash } from "@/lib/ledger";
 import { closeEmptyLot, looseBalances, lotKey, lotTerms, recordLoose, WRITE_OFF_LIMIT } from "@/lib/loose";
 import { priceSaleLine, purityRate, round2, round3 } from "@/lib/pricing";
+import { miscBalances } from "@/lib/misc-stock";
 import { heldFor, payOldDues } from "@/lib/sale-payments";
 
 // Writing a sale bill, for a new bill and for one being corrected. A correction first takes the
@@ -42,6 +44,8 @@ export type SalePayload = {
   items: Array<{ stockId: string; rate: number; makingPct: number }>;
   // Loose stock sold by weight out of one lot (type, melting, wastage, making); pieces too for a counted type.
   loose?: Array<{ itemTypeId: string; melting: number; wastage: number; making: number; weight: number; pieces?: number | null; rate: number; makingPct: number }>;
+  // Misc items (a stone, say) sold with the metal: quantity × unit price, no GST.
+  misc?: Array<{ itemId: string; qty: number; unitPrice: number }>;
   // Old metal the customer gives in exchange, set against the bill.
   oldGold?: Array<{ metal: string; weight: number; melting: number; amt: number }>;
   // Matured BCs of the customer spent on the bill, and how much of each.
@@ -70,7 +74,18 @@ export function parseSale(payload: SalePayload) {
     rate: round2(line.rate),
     makingPct: line.makingPct,
   }));
-  if (stockIds.length === 0 && loose.length === 0) throw new UserError("Add at least one piece or loose item to the bill.");
+  const misc = (payload.misc ?? []).map((line) => {
+    const qty = round3(line.qty);
+    const unitPrice = round2(line.unitPrice);
+    return { itemId: line.itemId, qty, unitPrice, amt: round2(qty * unitPrice) };
+  });
+  if (stockIds.length === 0 && loose.length === 0 && misc.length === 0) throw new UserError("Add at least one piece, loose item or misc item to the bill.");
+  if (misc.some((line) => !isUuid(line.itemId) || !(line.qty > 0) || !(line.unitPrice > 0))) {
+    throw new UserError("Every misc item needs a quantity and a unit price above zero.");
+  }
+  if (new Set(misc.map((line) => line.itemId)).size !== misc.length) {
+    throw new UserError("A misc item is listed twice. Put its whole quantity on one line.");
+  }
   if (new Set(stockIds).size !== stockIds.length || !stockIds.every(isUuid)) {
     throw new UserError("A piece is listed twice or is not valid.");
   }
@@ -111,7 +126,7 @@ export function parseSale(payload: SalePayload) {
   const paidOn = payload.paymentDate ? entryDate(payload.paymentDate) : date;
   if (parseDbDate(paidOn) < parseDbDate(date)) throw new UserError("The payment date cannot be before the bill date.");
 
-  return { ...payload, stockIds, loose, discount, paidAmt, fromLend, oldGold, bcs, date, paidOn };
+  return { ...payload, stockIds, loose, misc, discount, paidAmt, fromLend, oldGold, bcs, date, paidOn };
 }
 export type ParsedSale = ReturnType<typeof parseSale>;
 
@@ -121,7 +136,7 @@ export type Rewrite = { id: string; createdAt: Date; laterPaid: number; firstLat
 
 // Writes the bill and everything that goes with it. Returns the bill's id and what it set aside.
 export async function writeSale(tx: Tx, userId: number, sale: ParsedSale, rewrite?: Rewrite) {
-  const { stockIds, loose, discount, paidAmt, fromLend, oldGold, bcs, date, paidOn } = sale;
+  const { stockIds, loose, misc, discount, paidAmt, fromLend, oldGold, bcs, date, paidOn } = sale;
   const createdAt = rewrite?.createdAt;
   if (rewrite?.firstLater && parseDbDate(rewrite.firstLater) < parseDbDate(date)) {
     throw new UserError("A later payment on this bill was received before that date. Choose a bill date on or before it.");
@@ -181,6 +196,20 @@ export async function writeSale(tx: Tx, userId: number, sale: ParsedSale, rewrit
     }
   }
 
+  // Misc items: lock them so two bills cannot both sell the last of one, then check what is in hand.
+  if (misc.length > 0) {
+    const itemIds = misc.map((line) => line.itemId);
+    const locked = await tx.select({ id: miscItem.id }).from(miscItem).where(inArray(miscItem.id, itemIds)).for("update");
+    if (locked.length !== itemIds.length) throw new UserError("A misc item on this bill is not valid.");
+    const inHand = await miscBalances(tx, itemIds);
+    for (const line of misc) {
+      const row = inHand.find((item) => item.id === line.itemId);
+      if (!row || line.qty > row.inHand + 0.0005) {
+        throw new UserError(`Only ${round3(Math.max(0, row?.inHand ?? 0))} ${row?.unit ?? ""} of ${row?.name ?? "that item"} is in stock.`.replace(/\s+/g, " "));
+      }
+    }
+  }
+
   // Delivering an order: close it, and price its piece at the booked rate if one was fixed.
   let advance = 0;
   const bookedRates = new Map<string, number>();
@@ -229,7 +258,7 @@ export async function writeSale(tx: Tx, userId: number, sale: ParsedSale, rewrit
     ...priceSaleLine({ netWeight: line.weight, rate: line.rate, makingPct: line.makingPct }),
   }));
 
-  const computedAmt = round2([...lines, ...looseLines].reduce((sum, line) => sum + line.amt, 0));
+  const computedAmt = round2([...lines, ...looseLines, ...misc].reduce((sum, line) => sum + line.amt, 0));
   if (discount > computedAmt) throw new UserError("Discount is more than the bill amount.");
   const totalAmt = round2(computedAmt - discount);
   const oldGoldAmt = round2(oldGold.reduce((sum, old) => sum + old.amt, 0));
@@ -285,6 +314,12 @@ export async function writeSale(tx: Tx, userId: number, sale: ParsedSale, rewrit
     }
   }
 
+  if (misc.length > 0) {
+    await tx.insert(itemSaleMisc).values(misc.map((line) => ({
+      bill: saleBill.id, item: line.itemId, qty: line.qty, unitPrice: line.unitPrice, amt: line.amt, createdAt,
+    })));
+  }
+
   // None of these moves cash: the advance, the BC's instalments and the money held were
   // recorded when taken, old metal is an exchange.
   if (advance > 0) {
@@ -331,7 +366,7 @@ export async function writeSale(tx: Tx, userId: number, sale: ParsedSale, rewrit
     if (left > 0) throw new UserError(`The payment is ${inr(left)} more than this bill and what the customer already owes.`);
   }
 
-  return { saleBill, lines, looseLines, advance, towardsOld };
+  return { saleBill, lines, looseLines, misc, advance, towardsOld };
 }
 
 // Rows written in the same moment as the bill (in one transaction, so at one database time).
@@ -401,6 +436,9 @@ export async function unwriteSale(tx: Tx, saleId: string) {
   }
   if (lineIds.length > 0) await tx.delete(itemSale).where(eq(itemSale.bill, saleId));
 
+  // Misc items back in stock.
+  const miscLines = await tx.delete(itemSaleMisc).where(eq(itemSaleMisc.bill, saleId)).returning();
+
   // Pieces back where they were: out on approval if the bill closed an approval, else in the shop.
   const stockIds = lines.map((line) => line.item).filter((item): item is string => !!item);
   if (stockIds.length > 0) {
@@ -434,7 +472,7 @@ export async function unwriteSale(tx: Tx, saleId: string) {
   return {
     bill,
     rewrite: { id: saleId, createdAt, laterPaid, firstLater } satisfies Rewrite,
-    before: { bill, lines, payments: own, lendUsed, oldMetal: exchanged },
+    before: { bill, lines, misc: miscLines, payments: own, lendUsed, oldMetal: exchanged },
     alsoPaid: { sale: otherBills.map((row) => row.id), loan: loans.map((row) => row.id), repair: repairs.map((row) => row.id) },
   };
 }

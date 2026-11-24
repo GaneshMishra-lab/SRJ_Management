@@ -3,13 +3,15 @@ import { and, asc, eq, inArray, isNull, ne, sql } from "drizzle-orm";
 import { db } from "@/db";
 import { entity } from "@/db/schema/entities";
 import { lend, lendEntry, loan, loanEntry } from "@/db/schema/finance";
-import { itemOrder, itemPurchased, itemRepairing, itemSale, itemSaleBill, itemSaleDetails, itemStock, itemType, oldItem } from "@/db/schema/sales";
+import { bill, billPayment, itemOrder, itemPurchased, itemRepairing, itemSale, itemSaleBill, itemSaleDetails, itemSaleMisc, itemStock, itemType, looseStockLedger, oldItem } from "@/db/schema/sales";
+import { billStandard, tiedToSupplier } from "@/lib/purchase-bill";
 import { istDate, istTime, parseDbDate } from "@/lib/format";
 import { listBcs } from "@/lib/bc";
 import { CUSTOMER_TYPES } from "@/lib/entities";
 import { balanceOf } from "@/lib/dues";
 import { getCurrentRates } from "@/lib/ledger";
 import { looseBalances, lotKey, type LooseLot } from "@/lib/loose";
+import { miscBalances } from "@/lib/misc-stock";
 import { round2, round3 } from "@/lib/pricing";
 
 // What the sale and purchase bill forms choose from. Read here once, for the two places each
@@ -63,6 +65,10 @@ export async function saleFormData(day: string) {
   // A counted lot with no pieces left (only a leftover weight to be weighed off) cannot be sold from.
   const loose = (await looseBalances()).filter((row) => row.weight > 0 && (!row.counted || row.pieces > 0));
 
+  // Misc items in hand (stones and the like), sold on the bill by quantity.
+  const misc = (await miscBalances()).filter((row) => row.inHand > 0)
+    .map((row) => ({ id: row.id, name: row.name ?? "Item", unit: row.unit, inHand: row.inHand }));
+
   // Every BC not yet used up: a matured one is spent on the bill, a running one is shown so the
   // counter can tell the customer when it matures.
   const bcs = (await listBcs()).filter((row) => row.status !== "used").map((row) => ({
@@ -104,7 +110,7 @@ export async function saleFormData(day: string) {
 
   // A sale written up later is billed at its own day's rates.
   const rates = await getCurrentRates(day);
-  return { customers, pieces, loose, orders, bcs, held: owing(heldRows), udhari: [...owed].map(([customerId, amt]) => ({ customerId, amt })), rates };
+  return { customers, pieces, loose, misc, orders, bcs, held: owing(heldRows), udhari: [...owed].map(([customerId, amt]) => ({ customerId, amt })), rates };
 }
 
 export async function purchaseFormData() {
@@ -121,6 +127,78 @@ export async function purchaseFormData() {
   return { suppliers, itemTypes, orders };
 }
 
+// A purchase bill opened for correction: the form's lists, with the orders this bill's own items
+// were made for put back, and the bill as it stands. Null for a bill not found.
+export async function purchaseEditData(id: string) {
+  const [row] = await db.select().from(bill).where(eq(bill.id, id));
+  if (!row) return null;
+  const lists = await purchaseFormData();
+
+  const items = await db.select().from(itemPurchased).where(eq(itemPurchased.bill, id)).orderBy(asc(itemPurchased.createdAt), asc(itemPurchased.id));
+  const ids = items.map((item) => item.id);
+  const [pieces, loose, payments] = await Promise.all([
+    ids.length ? db.select({ id: itemStock.item }).from(itemStock).where(inArray(itemStock.item, ids)) : [],
+    ids.length ? db.select({ id: looseStockLedger.sourceId }).from(looseStockLedger).where(and(eq(looseStockLedger.sourceTable, "item_purchased"), inArray(looseStockLedger.sourceId, ids))) : [],
+    db.select({
+      payment: billPayment,
+      withBill: sql<boolean>`${billPayment.mode} in ('cash', 'online') and date_trunc('milliseconds', ${billPayment.createdAt}) = date_trunc('milliseconds', ${bill.createdAt})`,
+    }).from(billPayment).innerJoin(bill, eq(billPayment.bill, bill.id)).where(eq(billPayment.bill, id)),
+  ]);
+  const inShop = new Set([...pieces, ...loose].map((piece) => piece.id));
+
+  const linked = items.map((item) => item.order).filter((order): order is string => Boolean(order));
+  const ownOrders = linked.length
+    ? await db.select({ id: itemOrder.id, name: itemOrder.name, metal: itemOrder.metal, customerName: entity.name })
+      .from(itemOrder).leftJoin(entity, eq(itemOrder.customer, entity.id)).where(inArray(itemOrder.id, linked))
+    : [];
+  const orders = [...ownOrders, ...lists.orders.filter((order) => !linked.includes(order.id))];
+
+  const first = payments.find((p) => p.withBill)?.payment;
+  const later = payments.filter((p) => !p.withBill).map((p) => p.payment);
+  const at = parseDbDate(row.date ?? row.createdAt);
+  const tied = await tiedToSupplier(db, id);
+
+  return {
+    bill: row,
+    ...lists,
+    orders,
+    edit: {
+      id,
+      initial: {
+        supplierId: row.supplier ?? "",
+        metal: row.metal === "Silver" ? "Silver" as const : "Gold" as const,
+        standard: billStandard(row),
+        rate: row.rate && row.rate > 0 ? row.rate : null,
+        adjustment: row.adjustment ?? 0,
+        date: istDate(at),
+        time: istTime(at).slice(0, 5),
+        paidAmt: first?.amt ?? 0,
+        mode: first?.mode === "online" ? "online" as const : "cash" as const,
+        items: items.map((item) => ({
+          id: item.id,
+          itemTypeId: item.itemType ?? "",
+          grossWeight: item.grossWeight ?? 0,
+          netWeight: item.netWeight ?? 0,
+          melting: item.melting ?? 0,
+          wastage: item.wastage ?? 0,
+          making: item.making ?? 0,
+          extraCharges: item.extraCharges ?? 0,
+          orderId: item.order ?? undefined,
+          inShop: inShop.has(item.id),
+        })),
+      },
+      supplierLocked: inShop.size > 0
+        ? "Some items are already in stock, so the supplier stays."
+        : tied ? "Money or fine on this bill is set against the supplier's own accounts, so the supplier stays." : null,
+      metalLocked: inShop.size > 0,
+      paidLater: {
+        cash: round2(later.filter((p) => p.fineCredit === null).reduce((sum, p) => sum + (p.amt ?? 0), 0)),
+        fine: round3(later.reduce((sum, p) => sum + (p.fineCredit ?? 0), 0)),
+      },
+    },
+  };
+}
+
 // A sale bill opened for correction: the form's lists as for a new bill on the bill's day, with
 // what this bill itself took put back (its pieces, loose weight, order, BC balance and money
 // held), and the bill as it was entered, to start the form from. Null for a bill not found.
@@ -131,8 +209,9 @@ export async function saleEditData(id: string) {
   const day = istDate(billAt);
   const lists = await saleFormData(day);
 
-  const [lines, details, exchanged, lendUsed] = await Promise.all([
+  const [lines, miscLines, details, exchanged, lendUsed] = await Promise.all([
     db.select().from(itemSale).where(eq(itemSale.bill, id)).orderBy(asc(itemSale.createdAt)),
+    db.select().from(itemSaleMisc).where(eq(itemSaleMisc.bill, id)).orderBy(asc(itemSaleMisc.createdAt)),
     db.select({
       detail: itemSaleDetails,
       // Paid along with the bill (written in the same moment), or received later.
@@ -174,6 +253,20 @@ export async function saleEditData(id: string) {
     lot.pieces += line.pieces ?? 0;
   }
   const loose = lots.filter((row) => row.weight > 0 && (!row.counted || row.pieces > 0));
+
+  // Misc items with this bill's quantity back in them.
+  const misc = lists.misc.map((row) => ({ ...row }));
+  if (miscLines.length > 0) {
+    const all = await miscBalances(db, [...new Set(miscLines.map((line) => line.item))]);
+    for (const line of miscLines) {
+      const listed = misc.find((row) => row.id === line.item);
+      if (listed) listed.inHand = round3(listed.inHand + line.qty);
+      else {
+        const row = all.find((item) => item.id === line.item);
+        misc.push({ id: line.item, name: row?.name ?? "Item", unit: row?.unit ?? null, inHand: round3((row?.inHand ?? 0) + line.qty) });
+      }
+    }
+  }
 
   // The order this bill delivered, open again for it.
   let orders = lists.orders;
@@ -219,6 +312,7 @@ export async function saleEditData(id: string) {
       itemTypeId: line.itemType!, melting: line.melting ?? 0, wastage: line.lotWastage ?? 0, making: line.lotMaking ?? 0,
       weight: line.weight ?? 0, pieces: line.pieces ?? null, rate: line.rate ?? 0, makingPct: line.makingPct ?? 0,
     })),
+    misc: miscLines.map((line) => ({ itemId: line.item, qty: line.qty, unitPrice: line.unitPrice })),
     oldGold: exchanged.map((old) => ({ metal: old.metal ?? "Gold", weight: old.weight ?? 0, melting: old.melting ?? 0, amt: old.amt ?? 0 })),
     bcUse: Object.fromEntries(spentHere.map((use) => [use.bc!, use.amtPaid ?? 0])),
     fromLend,
@@ -230,5 +324,5 @@ export async function saleEditData(id: string) {
     paymentDate: paidOn !== day ? paidOn : "",
     laterPaid: round2(later.reduce((sum, row) => sum + (row.amtPaid ?? 0), 0)),
   };
-  return { bill, ...lists, pieces, loose, orders, bcs, held, initial };
+  return { bill, ...lists, pieces, loose, misc, orders, bcs, held, initial };
 }

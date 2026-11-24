@@ -7,6 +7,7 @@ import { createSale, editSale } from "@/app/actions/sales";
 import { GST_PCT, makingPctFor, priceSaleLine, purityRate, round2, round3 } from "@/lib/pricing";
 import { dateOnly, grams, inr, istDate } from "@/lib/format";
 import { Card, Field, Notice, SelectField, SummaryRow } from "@/components/ui";
+import { NumField } from "@/components/controls";
 import { PieceSearch } from "@/components/PieceSearch";
 import { SearchPicker } from "@/components/SearchPicker";
 import { btn, iconButtonClass, linkClass } from "@/lib/styles";
@@ -44,6 +45,9 @@ const lotTerms = (row: { melting: number; wastage: number; making: number }) =>
   [`${row.melting}%`, row.wastage ? `wastage ${row.wastage}%` : null, row.making ? `making ₹${row.making}/g` : null].filter(Boolean).join(" · ");
 const inStock = (row: Loose) => `${row.counted ? `${row.pieces} pcs · ` : ""}${grams(row.weight)} in stock`;
 type OldGold = { metal: string; weight: number; melting: number; amt: number };
+// A misc item in hand (a stone, say), and one sold on the bill: quantity × unit price, no GST.
+type Misc = { id: string; name: string; unit: string | null; inHand: number };
+type MiscLine = { itemId: string; qty: number; unitPrice: number };
 // A bill opened for correction, as it was entered: the form starts from it.
 export type SaleEdit = {
   id: string;
@@ -52,6 +56,7 @@ export type SaleEdit = {
     orderId: string;
     lines: Line[];
     looseLines: LooseLine[];
+    misc: MiscLine[];
     oldGold: OldGold[];
     bcUse: Record<string, number>;
     fromLend: number;
@@ -129,6 +134,7 @@ export function SaleForm({
   customers,
   pieces,
   loose = [],
+  misc = [],
   rates,
   orders,
   bcs = [],
@@ -142,6 +148,7 @@ export function SaleForm({
   customers: Customer[];
   pieces: Piece[];
   loose?: Loose[];
+  misc?: Misc[];
   rates: { Gold: number | null; Silver: number | null };
   orders: ReadyOrder[];
   bcs?: Bc[];
@@ -170,6 +177,7 @@ export function SaleForm({
   const [looseLines, setLooseLines] = useState<LooseLine[]>(start?.looseLines ?? []);
   const [orderId, setOrderId] = useState(start?.orderId ?? "");
   const [oldGold, setOldGold] = useState<OldGold[]>(start?.oldGold ?? []);
+  const [miscLines, setMiscLines] = useState<MiscLine[]>(start?.misc ?? []);
   const [bcUse, setBcUse] = useState<Record<string, number>>(start?.bcUse ?? {});
   // Money held for the customer spent on the bill; null means as much as the bill can take.
   const [lendUse, setLendUse] = useState<number | null>(start ? start.fromLend : null);
@@ -221,6 +229,13 @@ export function SaleForm({
     setLooseLines(looseLines.map((line, i) => (i === index ? { ...line, [field]: value } : line)));
   };
 
+  const miscById = new Map(misc.map((row) => [row.id, row]));
+  const miscAvailable = misc.filter((row) => !miscLines.some((line) => line.itemId === row.id));
+  const updateMisc = (index: number, field: "qty" | "unitPrice", value: number) => {
+    setMiscLines(miscLines.map((line, i) => (i === index ? { ...line, [field]: value } : line)));
+  };
+  const pricedMisc = miscLines.map((line) => ({ ...line, amt: round2(line.qty * line.unitPrice) }));
+
   // Delivering an order: bring in its customer and its piece, priced at the booked rate if there is one.
   const order = orders.find((o) => o.id === orderId);
   const chooseOrder = (id: string) => {
@@ -258,7 +273,7 @@ export function SaleForm({
     ...line,
     ...priceSaleLine({ netWeight: line.weight, rate: line.rate, makingPct: line.makingPct }),
   }));
-  const computedAmt = round2([...priced, ...pricedLoose].reduce((sum, line) => sum + line.amt, 0));
+  const computedAmt = round2([...priced, ...pricedLoose, ...pricedMisc].reduce((sum, line) => sum + line.amt, 0));
   const totalAmt = round2(computedAmt - discount);
   const advance = order?.advance ?? 0;
   const oldGoldAmt = round2(oldGold.reduce((sum, old) => sum + old.amt, 0));
@@ -278,7 +293,7 @@ export function SaleForm({
     e.preventDefault();
     setError(null);
     if (!customerId) return setError("Choose a customer.");
-    if (lines.length === 0 && looseLines.length === 0) return setError("Add at least one piece or loose item to the bill.");
+    if (lines.length === 0 && looseLines.length === 0 && miscLines.length === 0) return setError("Add at least one piece, loose item or misc item to the bill.");
     if (edit && !reason.trim()) return setError("Write what was wrong with the bill.");
 
     setLoading(true);
@@ -290,6 +305,7 @@ export function SaleForm({
       orderId: orderId || undefined,
       items: lines,
       loose: looseLines,
+      misc: miscLines,
       oldGold,
       bcs: bcUsed,
       fromLend,
@@ -434,7 +450,7 @@ export function SaleForm({
                       </div>
                     </div>
                     <div className="grid grid-cols-2 gap-4 sm:grid-cols-3">
-                      <Field
+                      <NumField
                         label="Rate (₹/g at this purity)"
                         type="number"
                         step="0.01"
@@ -443,7 +459,7 @@ export function SaleForm({
                         onChange={(e) => updateLine(index, "rate", Number(e.target.value))}
                         required
                       />
-                      <Field
+                      <NumField
                         label="Making % (with wastage)"
                         type="number"
                         step="0.001"
@@ -518,7 +534,7 @@ export function SaleForm({
                       </div>
                       <div className={`grid grid-cols-2 gap-4 ${row.counted ? "sm:grid-cols-3" : "sm:grid-cols-4"}`}>
                         {row.counted && (
-                          <Field
+                          <NumField
                             label="Pieces"
                             type="number"
                             step="1"
@@ -530,7 +546,7 @@ export function SaleForm({
                             required
                           />
                         )}
-                        <Field
+                        <NumField
                           label="Weight (g)"
                           type="number"
                           step="0.001"
@@ -540,7 +556,7 @@ export function SaleForm({
                           onChange={(e) => updateLoose(index, "weight", Number(e.target.value))}
                           required
                         />
-                        <Field
+                        <NumField
                           label="Rate (₹/g at this purity)"
                           type="number"
                           step="0.01"
@@ -549,7 +565,7 @@ export function SaleForm({
                           onChange={(e) => updateLoose(index, "rate", Number(e.target.value))}
                           required
                         />
-                        <Field
+                        <NumField
                           label="Making % (with wastage)"
                           type="number"
                           step="0.001"
@@ -568,6 +584,77 @@ export function SaleForm({
                       <p className="text-[13px] text-fg-3 tabular-nums">
                         Metal {inr(line.metalValue)} · Making {inr(line.makingAmt)} · GST {GST_PCT}% {inr(line.gst)}
                       </p>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </Card>
+        )}
+
+        {(misc.length > 0 || miscLines.length > 0) && (
+          <Card title="Misc items" hint="Stones and other misc items sold with the metal, such as the moonga in a panchdhatu ring. Quantity × unit price, no GST.">
+            <SearchPicker
+              items={miscAvailable}
+              itemKey={(row) => row.id}
+              itemText={(row) => row.name}
+              renderItem={(row) => (
+                <>
+                  <span className="min-w-0 flex-1 truncate font-medium text-fg">{row.name}</span>
+                  <span className="text-fg-2 tabular-nums">{row.inHand} {row.unit ?? ""} in stock</span>
+                </>
+              )}
+              onPick={(row) => setMiscLines([...miscLines, { itemId: row.id, qty: 0, unitPrice: 0 }])}
+              placeholder={miscAvailable.length === 0 ? "No more misc items in stock" : "Add a misc item: stone or other"}
+              emptyText="No misc item in stock matches."
+            />
+
+            {pricedMisc.length > 0 && (
+              <div className="mt-2 divide-y divide-line">
+                {pricedMisc.map((line, index) => {
+                  const row = miscById.get(line.itemId);
+                  const name = row?.name ?? "Misc item";
+                  return (
+                    <div key={line.itemId} className="space-y-3 py-5 last:pb-0">
+                      <div className="flex items-start justify-between gap-3">
+                        <div className="min-w-0">
+                          <p className="text-sm font-medium text-fg">{name}</p>
+                          <p className="text-[13px] text-fg-3">{row ? `${row.inHand} ${row.unit ?? ""} in stock` : ""}</p>
+                        </div>
+                        <div className="flex items-center gap-2">
+                          <p className="font-serif text-lg font-medium text-fg tabular-nums">{inr(line.amt)}</p>
+                          <button
+                            type="button"
+                            onClick={() => setMiscLines(miscLines.filter((_, i) => i !== index))}
+                            aria-label={`Remove ${name}`}
+                            title="Remove"
+                            className={`-my-1 ${iconButtonClass} hover:text-bad`}
+                          >
+                            <Trash2 className="h-4 w-4" />
+                          </button>
+                        </div>
+                      </div>
+                      <div className="grid grid-cols-2 gap-4">
+                        <NumField
+                          label={`Quantity${row?.unit ? ` (${row.unit})` : ""}`}
+                          type="number"
+                          step="0.001"
+                          min="0.001"
+                          max={row?.inHand}
+                          value={line.qty || ""}
+                          onChange={(e) => updateMisc(index, "qty", Number(e.target.value))}
+                          required
+                        />
+                        <NumField
+                          label={`Unit price (₹${row?.unit ? ` per ${row.unit}` : ""})`}
+                          type="number"
+                          step="0.01"
+                          min="0.01"
+                          value={line.unitPrice || ""}
+                          onChange={(e) => updateMisc(index, "unitPrice", Number(e.target.value))}
+                          required
+                        />
+                      </div>
                     </div>
                   );
                 })}
@@ -595,9 +682,9 @@ export function SaleForm({
                     <option value="Silver">Silver</option>
                     <option value="Phuli">Phuli</option>
                   </SelectField>
-                  <Field label="Weight (g)" type="number" step="0.001" min="0.001" value={old.weight || ""} onChange={(e) => updateOldGold(index, "weight", Number(e.target.value))} required />
-                  <Field label="Melting (%)" type="number" step="0.001" min="0.001" max="100" value={old.melting || ""} onChange={(e) => updateOldGold(index, "melting", Number(e.target.value))} required />
-                  <Field label="Agreed value (₹)" type="number" step="0.01" min="0.01" value={old.amt || ""} onChange={(e) => updateOldGold(index, "amt", Number(e.target.value))} placeholder={String(suggestOldValue(old) || "")} required />
+                  <NumField label="Weight (g)" type="number" step="0.001" min="0.001" value={old.weight || ""} onChange={(e) => updateOldGold(index, "weight", Number(e.target.value))} required />
+                  <NumField label="Melting (%)" type="number" step="0.001" min="0.001" max="100" value={old.melting || ""} onChange={(e) => updateOldGold(index, "melting", Number(e.target.value))} required />
+                  <NumField label="Agreed value (₹)" type="number" step="0.01" min="0.01" value={old.amt || ""} onChange={(e) => updateOldGold(index, "amt", Number(e.target.value))} placeholder={String(suggestOldValue(old) || "")} required />
                   <div className="col-span-2 flex h-10 items-center justify-between gap-3 md:col-span-1">
                     <button type="button" onClick={() => updateOldGold(index, "amt", suggestOldValue(old))} className={`text-[13px] ${linkClass}`}>
                       Use {inr(suggestOldValue(old))}
@@ -616,7 +703,7 @@ export function SaleForm({
       <aside className="lg:sticky lg:top-24">
         <Card title="Payment">
           <div className="space-y-4">
-            <Field
+            <NumField
               label="Discount (₹)"
               type="number"
               step="0.01"
@@ -637,7 +724,7 @@ export function SaleForm({
               }
               const most = Math.min(row.balance, forBc(row.id));
               return (
-                <Field
+                <NumField
                   key={row.id}
                   label={`From ${name} (₹)`}
                   type="number"
@@ -658,7 +745,7 @@ export function SaleForm({
               );
             })}
             {heldAmt > 0 && (
-              <Field
+              <NumField
                 label="From money the shop holds (₹)"
                 type="number"
                 step="0.01"
@@ -669,7 +756,7 @@ export function SaleForm({
                 hint={`${inr(heldAmt)} held for this customer (सावकारी). Set 0 to keep it held.`}
               />
             )}
-            <Field
+            <NumField
               label={edit ? "Amount paid with the bill (₹)" : "Amount paid now (₹)"}
               type="number"
               step="0.01"

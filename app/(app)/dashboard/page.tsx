@@ -13,6 +13,8 @@ import { round2 } from "@/lib/pricing";
 import { dateOnly, dateTime, grams, inr, istDate, istDayRange } from "@/lib/format";
 import { cashBalances, getCurrentRates } from "@/lib/ledger";
 import { looseBalances } from "@/lib/loose";
+import { billPosition, dueText } from "@/lib/purchase-calc";
+import { billOpen } from "@/lib/purchase-bill";
 import { dueReminders } from "@/lib/reminders";
 import { btn, hintClass, inputClass, labelClass, linkClass } from "@/lib/styles";
 
@@ -57,10 +59,13 @@ export default async function Dashboard() {
   // What is owed to suppliers and is overdue, or falls due within the week.
   const soon = dueDateFrom(today, 7);
   const owedBills = await db
-    .select({ id: bill.id, dueDate: bill.dueDate, total: bill.billAmt, paid: bill.paidAmt, what: bill.metal, supplier: entity.name })
+    .select({
+      id: bill.id, dueDate: bill.dueDate, what: bill.metal, supplier: entity.name,
+      billAmt: bill.billAmt, paidAmt: bill.paidAmt, rate: bill.rate, fine: bill.fine, labour: bill.labour, adjustment: bill.adjustment, finePaid: bill.finePaid,
+    })
     .from(bill)
     .leftJoin(entity, eq(bill.supplier, entity.id))
-    .where(and(lte(bill.dueDate, soon), sql`coalesce(${bill.billAmt}, 0) > coalesce(${bill.paidAmt}, 0)`));
+    .where(and(lte(bill.dueDate, soon), billOpen));
   const owedMisc = await db
     .select({ id: miscTrade.id, dueDate: miscTrade.dueDate, total: miscTrade.amt, paid: miscTrade.paidAmt, what: miscItem.name, supplier: entity.name })
     .from(miscTrade)
@@ -68,13 +73,17 @@ export default async function Dashboard() {
     .leftJoin(entity, eq(miscTrade.entity, entity.id))
     .where(and(eq(miscTrade.type, "purchase"), lte(miscTrade.dueDate, soon), sql`coalesce(${miscTrade.amt}, 0) > coalesce(${miscTrade.paidAmt}, 0)`));
   const dues = [
-    ...owedBills.map((row) => ({ ...row, what: `${row.what ?? ""} bill`.trim(), href: `/purchases/${row.id}` })),
-    ...owedMisc.map((row) => ({ ...row, href: "/misc" })),
-  ]
-    .map((row) => {
+    // A bill with no rate yet owes fine in grams as well: it is shown so, and counts its rupees only.
+    ...owedBills.map((row) => {
+      const at = billPosition(row);
+      return { id: row.id, dueDate: row.dueDate, supplier: row.supplier, what: `${row.what ?? ""} bill`.trim(), href: `/purchases/${row.id}`, balance: Math.max(0, at.rupeesDue), shown: dueText(at), open: at.open };
+    }),
+    ...owedMisc.map((row) => {
       const balance = round2((row.total ?? 0) - (row.paid ?? 0));
-      return { ...row, balance, credit: dueStatus(row.dueDate, balance, today) };
-    })
+      return { id: row.id, dueDate: row.dueDate, supplier: row.supplier, what: row.what, href: "/misc", balance, shown: inr(balance), open: balance > 0 };
+    }),
+  ]
+    .map((row) => ({ ...row, credit: dueStatus(row.dueDate, row.open ? Math.max(row.balance, 1) : 0, today) }))
     .sort((a, b) => (a.dueDate ?? "").localeCompare(b.dueDate ?? ""));
 
   const recent = await db.select().from(cashLedger).orderBy(desc(cashLedger.date), desc(cashLedger.createdAt)).limit(8);
@@ -135,7 +144,7 @@ export default async function Dashboard() {
                   </div>
                   <div className="flex shrink-0 items-center gap-3">
                     {row.credit && <StatusBadge tone={row.credit.tone}>{row.credit.label}</StatusBadge>}
-                    <span className="text-sm text-fg tabular-nums">{inr(row.balance)}</span>
+                    <span className="text-sm text-fg tabular-nums">{row.shown}</span>
                   </div>
                 </Link>
               </li>

@@ -10,6 +10,7 @@ import { getCurrentUser } from "@/lib/dal";
 import { dueStatus } from "@/lib/due";
 import { CUSTOMER_TYPES, listEntities } from "@/lib/entities";
 import { dateOnly, dateTime, inr } from "@/lib/format";
+import { miscBalances } from "@/lib/misc-stock";
 import { round2 } from "@/lib/pricing";
 
 export default async function MiscPage() {
@@ -18,20 +19,8 @@ export default async function MiscPage() {
   const categories = await db.select().from(miscCategory).orderBy(asc(miscCategory.name));
   const people = await listEntities([...CUSTOMER_TYPES, "supplier"]);
 
-  // Quantity in hand is what was bought minus what was sold.
-  const items = await db
-    .select({
-      id: miscItem.id,
-      name: miscItem.name,
-      unit: miscItem.unit,
-      categoryName: miscCategory.name,
-      inHand: sql<number>`coalesce(sum(case when ${miscTrade.type} = 'purchase' then ${miscTrade.qty} when ${miscTrade.type} = 'sale' then -${miscTrade.qty} end), 0)`.mapWith(Number),
-    })
-    .from(miscItem)
-    .leftJoin(miscCategory, eq(miscItem.category, miscCategory.id))
-    .leftJoin(miscTrade, eq(miscTrade.item, miscItem.id))
-    .groupBy(miscItem.id, miscCategory.name)
-    .orderBy(asc(miscItem.name));
+  // Quantity in hand: bought, less sold here and on sale bills.
+  const items = await miscBalances();
 
   const trades = await db
     .select({ trade: miscTrade, itemName: miscItem.name, unit: miscItem.unit, partyName: entity.name })
@@ -53,7 +42,7 @@ export default async function MiscPage() {
 
   return (
     <div className="space-y-6">
-      <PageHeader title="Misc Items" subtitle="Boxes, gemstones, silver articles and other things traded by count." />
+      <PageHeader title="Misc Items" subtitle="Boxes, gemstones, silver articles and other things traded by count or weight. Stones can also go on a sale bill with the metal." />
 
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
         <Card title="Buy or sell" className="lg:col-span-2">
@@ -61,7 +50,7 @@ export default async function MiscPage() {
             <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
               <SelectField label="Type" name="type" options={[{ value: "sale", label: "Sale" }, { value: "purchase", label: "Purchase" }]} />
               <SelectField label="Item" name="item" options={items.map((item) => ({ value: item.id, label: `${item.name} (${item.unit})` }))} />
-              <Field label="Quantity" name="qty" type="number" step="1" min="1" required />
+              <Field label="Quantity" name="qty" type="number" step="0.001" min="0.001" required />
               <Rupees label="Unit price (₹)" name="unitPrice" required />
             </div>
             <EntityFields label="Customer or supplier" entities={people} newLabel="Or a new one" />
@@ -87,7 +76,7 @@ export default async function MiscPage() {
             <ActionForm action={addMiscItem} submitLabel="Add item">
               <SelectField label="Category" name="category" options={categories.map((category) => ({ value: category.id, label: category.name ?? "Unnamed" }))} />
               <Field label="Name" name="name" type="text" required />
-              <SelectField label="Unit" name="unit" options={["piece", "pair", "set", "gram"]} />
+              <SelectField label="Unit" name="unit" options={["piece", "pair", "set", "gram", "ratti", "carat"]} />
             </ActionForm>
           </Card>
         </div>

@@ -24,6 +24,8 @@ import { entryDate, fail, FormState, isUuid, num, text, UserError } from "@/lib/
 import { isCashMode, locationFor, recordCash } from "@/lib/ledger";
 import { closeEmptyLot, looseBalances, looseOfPurchase, lotKey, lotTerms, recordLoose } from "@/lib/loose";
 import { round2, round3 } from "@/lib/pricing";
+import { inr } from "@/lib/format";
+import { lockBill, refreshBill } from "@/lib/purchase-bill";
 
 type Tx = Parameters<Parameters<typeof db.transaction>[0]>[0];
 
@@ -627,19 +629,19 @@ export async function creditSupplierReturn(returnId: string, _prev: FormState, f
       stockId = ret.item;
       if (amt > due) throw new UserError("That is more than what the supplier still owes for this return.");
 
-      const [credited] = await tx.update(bill)
-        .set({ paidAmt: sql`coalesce(${bill.paidAmt}, 0) + ${amt}`, updatedAt: new Date() })
-        .where(and(
-          eq(bill.id, billId),
-          eq(bill.supplier, ret.supplier),
-          sql`coalesce(${bill.paidAmt}, 0) + ${amt} <= coalesce(${bill.billAmt}, 0)`,
-        ))
-        .returning();
-      if (!credited) throw new UserError("That bill is not this supplier's, or the credit is more than what is due on it.");
+      // Rupees on a bill go to its making and extra charges first; beyond them only once it has a rate.
+      const { row: credited, position } = await lockBill(tx, billId);
+      if (credited.supplier !== ret.supplier) throw new UserError("That bill is not this supplier's.");
+      if (amt > position.rupeesDue + 0.005) {
+        throw new UserError(position.ratePending
+          ? `That bill has no rate fixed yet, so only ${inr(position.rupeesDue)} of making and extra charges can be credited to it.`
+          : `The credit is more than what is due on that bill (${inr(position.rupeesDue)}).`);
+      }
 
       const [payment] = await tx.insert(billPayment).values({
         bill: billId, date, amt, mode: "return_credit",
       }).returning();
+      await refreshBill(tx, billId);
       const [row] = await tx.insert(supplierReturnSettlement).values({
         supplierReturn: returnId, date, mode: "bill_credit", amt, billPayment: payment.id,
       }).returning();

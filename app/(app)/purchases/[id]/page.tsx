@@ -1,11 +1,11 @@
 import Link from "next/link";
 import { notFound } from "next/navigation";
-import { asc, eq } from "drizzle-orm";
+import { and, asc, eq, inArray } from "drizzle-orm";
 import { db } from "@/db";
 import { entity } from "@/db/schema/entities";
-import { bill, billPayment, itemPurchased, itemStock, itemType, looseStockLedger } from "@/db/schema/sales";
+import { bill, billPayment, itemPurchased, itemStock, itemType, looseStockLedger, supplierFineEntry } from "@/db/schema/sales";
 import { looseFromPurchase } from "@/lib/loose";
-import { addBillFinePayment, addBillLangdiPayment, addBillPayment, setBillDueDate } from "@/app/actions/purchases";
+import { addBillFinePayment, addBillLangdiPayment, addBillPayment, payBillFromFineHeld, payBillFromLoan, setBillDueDate } from "@/app/actions/purchases";
 import { RowLink } from "@/components/controls";
 import { CreditFields } from "@/components/CreditFields";
 import { Card, DateField, Field, ModeField, PageHeader, SelectField, Stats, StatusBadge } from "@/components/ui";
@@ -14,11 +14,25 @@ import { getCurrentUser } from "@/lib/dal";
 import { isUuid } from "@/lib/form";
 import { creditDaysOf, dueStatus } from "@/lib/due";
 import { dateOnly, dateTime, grams, inr, istDate, parseDbDate } from "@/lib/format";
-import { round2 } from "@/lib/pricing";
-import { linkClass, rowClass, stockStatus, tdClass, thClass } from "@/lib/styles";
+import { billPosition, dueText, MILLIGRAM, PAISA } from "@/lib/purchase-calc";
+import { billStandard, fineHeld, loanBalance } from "@/lib/purchase-bill";
+import { btn, linkClass, rowClass, stockStatus, tdClass, thClass } from "@/lib/styles";
+
+// How each kind of payment line reads. Metal lines are counted in grams, the rest in rupees.
+const PAID_BY: Record<string, string> = {
+  cash: "Cash",
+  online: "Online",
+  return_credit: "Credit for a returned piece",
+  loan: "From the supplier's loan account",
+  to_loan: "Paid beyond the bill, moved to the supplier's loan account",
+  fine: "Fine",
+  langdi: "Langdi",
+  fine_balance: "From fine the supplier holds",
+  fine_to_balance: "Fine beyond the bill, now held by the supplier",
+};
 
 export default async function PurchaseBillPage({ params }: { params: Promise<{ id: string }> }) {
-  await getCurrentUser();
+  const user = await getCurrentUser();
   const { id } = await params;
   if (!isUuid(id)) notFound();
 
@@ -57,32 +71,73 @@ export default async function PurchaseBillPage({ params }: { params: Promise<{ i
   const typeNames = new Map((await db.select({ id: itemType.id, name: itemType.name }).from(itemType)).map((type) => [type.id, type.name]));
   const toLabel = items.filter((item) => !item.stockId && !item.looseId).length;
 
-  const payments = await db.select().from(billPayment).where(eq(billPayment.bill, id)).orderBy(asc(billPayment.date));
+  const payments = await db.select().from(billPayment).where(eq(billPayment.bill, id)).orderBy(asc(billPayment.date), asc(billPayment.createdAt));
+  // Fine given beyond what the bill owed, which the supplier now holds for the shop.
+  const beyond = payments.length
+    ? await db.select({ payment: supplierFineEntry.billPayment, weight: supplierFineEntry.weight }).from(supplierFineEntry)
+      .where(and(inArray(supplierFineEntry.billPayment, payments.map((p) => p.id)), eq(supplierFineEntry.mode, "excess")))
+    : [];
+  const beyondOf = new Map(beyond.map((row) => [row.payment, row.weight]));
 
   const b = purchase.bill;
-  const due = round2((b.billAmt ?? 0) - (b.paidAmt ?? 0));
-  const fineDue = b.rate ? due / b.rate : 0;
-  const credit = dueStatus(b.dueDate, due);
+  const at = billPosition(b);
+  const standard = billStandard(b);
+  const supplier = b.supplier;
+  const [loan, held] = supplier ? await Promise.all([loanBalance(db, supplier), fineHeld(db, supplier, b.metal ?? "Gold")]) : [{ balance: 0 }, []];
+  const credit = dueStatus(b.dueDate, at.open ? Math.max(at.rupeesDue, 1) : 0);
   const billDay = istDate(parseDbDate(b.date ?? b.createdAt));
+  // Rupees can be paid while any labour is left, or (with a rate, or with one fixed now) for the fine.
+  const rupeesPayable = at.open;
+  // Built afresh for each card that shows it, so that each gets its own field id.
+  const rateField = () => at.ratePending && (
+    <Field
+      label="Rate to fix (₹ per gram fine)"
+      name="rate"
+      type="number"
+      step="0.01"
+      min="0"
+      hint={at.labourLeft > PAISA
+        ? `Needed only to pay beyond the ${inr(at.labourLeft)} of making and extra charges left. It fixes the bill's rate.`
+        : "The making and extra charges are paid; to pay for the fine in rupees, enter the rate. It fixes the bill's rate."}
+    />
+  );
 
   return (
     <div className="space-y-6">
       <PageHeader
         back={{ href: "/purchases", label: "Purchases" }}
-        title={<>{purchase.supplierName ?? "Unknown supplier"}<StatusBadge tone={due > 0 ? "warn" : "ok"}>{due > 0 ? "Pending" : "Paid"}</StatusBadge>{credit && credit.tone !== "neutral" && <StatusBadge tone={credit.tone}>{credit.label}</StatusBadge>}</>}
-        subtitle={`${b.metal} bill of ${dateOnly(b.date)} · standard ${b.standard ?? "not recorded"} · rate ${inr(b.rate)} per gram fine`}
-      />
+        title={<>
+          {purchase.supplierName ?? "Unknown supplier"}
+          <StatusBadge tone={at.open ? "warn" : "ok"}>{at.open ? "Pending" : "Paid"}</StatusBadge>
+          {at.ratePending && at.open && <StatusBadge tone="info">Rate pending</StatusBadge>}
+          {credit && credit.tone !== "neutral" && <StatusBadge tone={credit.tone}>{credit.label}</StatusBadge>}
+        </>}
+        subtitle={`${b.metal} bill of ${dateOnly(b.date)} · standard ${b.standard ?? "not recorded"} · ${at.rate ? `rate ${inr(at.rate)} per gram fine` : "rate not fixed"}`}
+      >
+        {user.role === "owner" && (
+          <Link href={`/purchases/${id}/edit`} className={btn("secondary")} title="Correct a mistake on this bill: items, charges, rate, payment with the bill, supplier or day">Edit bill</Link>
+        )}
+      </PageHeader>
 
       <Stats items={[
-        { name: "Bill amount", value: inr(b.billAmt) },
-        { name: "Paid", value: inr(b.paidAmt) },
+        {
+          name: "Fine owed",
+          value: grams(at.fine),
+          note: `${inr(at.making)} making and extra charges${at.adjustment ? `, ${at.adjustment < 0 ? "less" : "plus"} ${inr(Math.abs(at.adjustment))} adjustment` : ""}`,
+        },
+        { name: "Bill amount", value: at.rate ? inr(b.billAmt) : "Rate not fixed", note: at.rate ? undefined : "The fine is owed in grams" },
+        {
+          name: "Paid",
+          value: [at.cash ? inr(at.cash) : null, at.finePaid ? grams(at.finePaid) : null].filter(Boolean).join(" + ") || inr(0),
+        },
         {
           name: "Balance due",
-          value: inr(due),
-          tone: credit?.tone === "bad" ? "bad" : due > 0 ? "accent" : undefined,
-          note: due <= 0 ? undefined : credit ? `By ${dateOnly(b.dueDate)} · ${credit.label.toLowerCase()}` : "No due date set",
+          value: dueText(at),
+          tone: credit?.tone === "bad" ? "bad" : at.open ? "accent" : undefined,
+          note: !at.open ? undefined : at.rate
+            ? `Or ${grams(at.gramsLeft)} fine${at.labourLeft > PAISA ? ` and ${inr(at.labourLeft)}` : ""}${b.dueDate ? ` · by ${dateOnly(b.dueDate)}` : ""}`
+            : b.dueDate ? `By ${dateOnly(b.dueDate)}${credit ? ` · ${credit.label.toLowerCase()}` : ""}` : "No due date set",
         },
-        { name: "Due in fine", value: grams(fineDue) },
       ]} />
 
       <Card title="Pieces" hint={toLabel > 0 ? `As billed. ${toLabel} still to be added to stock.` : "As billed. All are in stock."} flush>
@@ -96,7 +151,7 @@ export default async function PurchaseBillPage({ params }: { params: Promise<{ i
                 <th className={`${thClass} border-t text-right`}>Wastage</th>
                 <th className={`${thClass} border-t text-right`}>Making /g</th>
                 <th className={`${thClass} border-t text-right`}>Extra</th>
-                <th className={`${thClass} border-t text-right`}>Amount</th>
+                <th className={`${thClass} border-t text-right`}>{at.rate ? "Amount" : "Making and extra"}</th>
                 <th className={`${thClass} border-t`}>Now</th>
               </tr>
             </thead>
@@ -142,49 +197,56 @@ export default async function PurchaseBillPage({ params }: { params: Promise<{ i
             <p className="px-5 pb-5 text-sm text-fg-3">No payments yet.</p>
           ) : (
             <ul>
-              {payments.map((payment) => (
-                <li key={payment.id} className="flex items-center justify-between gap-4 border-t border-line px-5 py-3">
-                  <div className="min-w-0">
-                    <p className="text-sm text-fg capitalize">
-                      {payment.mode?.replace("_", " ")}
-                      {payment.fineWeight ? <span className="normal-case text-fg-3"> · {grams(payment.fineWeight)} fine ({payment.standard})</span> : null}
-                    </p>
-                    <p className="text-[13px] text-fg-3">{dateTime(payment.date)}</p>
-                  </div>
-                  <span className="shrink-0 text-sm text-fg tabular-nums">{inr(payment.amt)}</span>
-                </li>
-              ))}
+              {payments.map((payment) => {
+                const metal = payment.fineCredit !== null;
+                const extra = beyondOf.get(payment.id);
+                return (
+                  <li key={payment.id} className="flex items-center justify-between gap-4 border-t border-line px-5 py-3">
+                    <div className="min-w-0">
+                      <p className="text-sm text-fg">
+                        {PAID_BY[payment.mode ?? ""] ?? payment.mode}
+                        {payment.mode === "fine" || payment.mode === "fine_balance"
+                          ? <span className="text-fg-3"> · {grams(payment.fineWeight)} of {payment.standard}</span>
+                          : null}
+                      </p>
+                      <p className="text-[13px] text-fg-3">
+                        {dateTime(payment.date)}
+                        {extra ? <> · {grams(extra)} beyond the bill, held by the supplier</> : null}
+                      </p>
+                    </div>
+                    <span className="shrink-0 text-sm text-fg tabular-nums">{metal ? grams(payment.fineCredit) : inr(payment.amt)}</span>
+                  </li>
+                );
+              })}
             </ul>
           )}
         </Card>
 
-        {due > 0 && (
-          <Card title="Pay supplier">
+        {rupeesPayable && (
+          <Card title="Pay supplier" hint={at.ratePending && at.labourLeft > PAISA ? `Rupees go to the making and extra charges first (${inr(at.labourLeft)} left).` : undefined}>
             <ActionForm action={addBillPayment.bind(null, id)} submitLabel="Record payment">
               <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-                <Field label="Amount (₹)" name="amt" type="number" step="0.01" min="0.01" max={due} required />
+                <Field label="Amount (₹)" name="amt" type="number" step="0.01" min="0.01" max={at.rate ? at.rupeesDue : undefined} required />
                 <ModeField label="Paid from" />
               </div>
+              {rateField()}
               <DateField />
             </ActionForm>
           </Card>
         )}
 
-        {due > 0 && (
-          <Card
-            title="Supplier's credit"
-            hint={b.dueDate
-              ? `To be paid by ${dateOnly(b.dueDate)}, ${creditDaysOf(billDay, b.dueDate)} days from the bill. Enter new days or a new date to change it; save both empty to remove it.`
-              : "No due date yet. Days are counted from the bill's date."}
-          >
-            <ActionForm action={setBillDueDate.bind(null, id)} submitLabel="Save due date" tone="secondary">
-              <CreditFields baseDay={billDay} />
+        {rupeesPayable && loan.balance > PAISA && (
+          <Card title="From the supplier's loan account" hint={`The supplier owes the shop ${inr(loan.balance)}. Using it here moves no cash.`}>
+            <ActionForm action={payBillFromLoan.bind(null, id)} submitLabel="Use loan money">
+              <Field label="Amount (₹)" name="amt" type="number" step="0.01" min="0.01" max={loan.balance} required />
+              {rateField()}
+              <DateField />
             </ActionForm>
           </Card>
         )}
 
-        {due > 0 && (
-          <Card title="Pay in fine" hint={`Valued at this bill's rate and standard. Clears the bill at ${grams(fineDue)}.`}>
+        {at.gramsLeft > MILLIGRAM && (
+          <Card title="Pay in fine" hint={`Takes grams off the ${grams(at.gramsLeft)} owed (${standard}); the rate does not come into it. Anything given beyond that is held by the supplier for the shop.`}>
             <ActionForm action={addBillFinePayment.bind(null, id)} submitLabel="Record fine payment">
               <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
                 <Field label="Fine weight given (g)" name="weight" type="number" step="0.001" min="0.001" required />
@@ -195,7 +257,19 @@ export default async function PurchaseBillPage({ params }: { params: Promise<{ i
           </Card>
         )}
 
-        {due > 0 && (
+        {at.gramsLeft > MILLIGRAM && held.length > 0 && (
+          <Card title="From fine the supplier holds" hint={`The supplier holds ${held.map((row) => `${grams(row.weight)} of ${row.standard}`).join(" and ")} for the shop. No metal moves.`}>
+            <ActionForm action={payBillFromFineHeld.bind(null, id)} submitLabel="Use held fine">
+              <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+                <Field label="Fine to use (g)" name="weight" type="number" step="0.001" min="0.001" max={held[0].weight} required />
+                <SelectField label="Of" name="standard" options={held.map((row) => ({ value: row.standard, label: `${row.standard} (${grams(row.weight)} held)` }))} />
+              </div>
+              <DateField />
+            </ActionForm>
+          </Card>
+        )}
+
+        {at.gramsLeft > MILLIGRAM && (
           <Card title="Pay in langdi" hint="(weight − deduction) × (tested purity − agreed cut), counted in this bill's standard. E.g. tested 76.2 with a 0.1 cut is valued at 76.1.">
             <ActionForm action={addBillLangdiPayment.bind(null, id)} submitLabel="Record langdi payment">
               <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
@@ -205,6 +279,19 @@ export default async function PurchaseBillPage({ params }: { params: Promise<{ i
                 <Field label="Purity cut (%)" name="purityCut" type="number" step="0.001" min="0" max="100" defaultValue="0" />
               </div>
               <DateField />
+            </ActionForm>
+          </Card>
+        )}
+
+        {at.open && (
+          <Card
+            title="Supplier's credit"
+            hint={b.dueDate
+              ? `To be paid by ${dateOnly(b.dueDate)}, ${creditDaysOf(billDay, b.dueDate)} days from the bill. Enter new days or a new date to change it; save both empty to remove it.`
+              : "No due date yet. Days are counted from the bill's date."}
+          >
+            <ActionForm action={setBillDueDate.bind(null, id)} submitLabel="Save due date" tone="secondary">
+              <CreditFields baseDay={billDay} />
             </ActionForm>
           </Card>
         )}

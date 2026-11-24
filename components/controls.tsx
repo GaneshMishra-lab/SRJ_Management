@@ -1,6 +1,7 @@
 "use client";
 
-import { useActionState, useEffect, useRef } from "react";
+import { useActionState, useEffect, useRef, useState } from "react";
+import { Field } from "@/components/ui";
 import { useRouter } from "next/navigation";
 import { Search, Trash2, X } from "lucide-react";
 import type { FormState } from "@/lib/form";
@@ -124,3 +125,19 @@ export const matches = (query: string, ...fields: (string | number | null | unde
   const haystack = fields.join(" ").toLowerCase();
   return query.toLowerCase().split(/\s+/).filter(Boolean).every((word) => haystack.includes(word));
 };
+
+// A number box whose value lives in the form's state. While it is being typed in it shows exactly what was
+// typed, so "0." and "0.0" on the way to "0.04" are not turned into 0 and wiped from the box.
+export function NumField(props: React.ComponentProps<typeof Field>) {
+  const [draft, setDraft] = useState<string | null>(null);
+  return (
+    <Field
+      type="number"
+      {...props}
+      value={draft ?? props.value}
+      onFocus={(e) => { setDraft(e.target.value); props.onFocus?.(e); }}
+      onBlur={(e) => { setDraft(null); props.onBlur?.(e); }}
+      onChange={(e) => { setDraft(e.target.value); props.onChange?.(e); }}
+    />
+  );
+}

@@ -24,6 +24,8 @@ import { isUuid } from "@/lib/form";
 import { dateOnly, dateTime, grams, inr, istDate } from "@/lib/format";
 import { BOOKS_OPENED, getCurrentRates } from "@/lib/ledger";
 import { pieceCost, round2, round3 } from "@/lib/pricing";
+import { billPosition } from "@/lib/purchase-calc";
+import { billOpen } from "@/lib/purchase-bill";
 import { STANDARD_PURITY, Standard } from "@/lib/standards";
 import { inputClass, linkClass, stockStatus } from "@/lib/styles";
 
@@ -79,13 +81,16 @@ export default async function StockPiecePage({ params }: { params: Promise<{ id:
     : [];
   const supplierRet = ret ? { ret, settled: settlement?.settled ?? 0 } : undefined;
 
-  // The supplier's unpaid bills, which a return can be credited against.
+  // The supplier's unpaid bills, which a return can be credited against: those with rupees due
+  // (on a bill with no rate yet, only its making and extra charges are in rupees).
   const openBills = ret
-    ? await db
-        .select({ id: bill.id, date: bill.date, billAmt: bill.billAmt, paidAmt: bill.paidAmt })
+    ? (await db
+        .select({ id: bill.id, date: bill.date, billAmt: bill.billAmt, paidAmt: bill.paidAmt, rate: bill.rate, fine: bill.fine, labour: bill.labour, finePaid: bill.finePaid, adjustment: bill.adjustment })
         .from(bill)
-        .where(and(eq(bill.supplier, ret.supplier), sql`coalesce(${bill.paidAmt}, 0) < coalesce(${bill.billAmt}, 0)`))
-        .orderBy(asc(bill.date))
+        .where(and(eq(bill.supplier, ret.supplier), billOpen))
+        .orderBy(asc(bill.date)))
+        .map((open) => ({ ...open, rupeesDue: billPosition(open).rupeesDue }))
+        .filter((open) => open.rupeesDue > 0.005)
     : [];
 
   const [melt] = piece.stock.langdiEntry
@@ -321,7 +326,7 @@ export default async function StockPiecePage({ params }: { params: Promise<{ id:
                       name="bill"
                       options={openBills.map((open) => ({
                         value: open.id,
-                        label: `${dateTime(open.date)} · due ${inr((open.billAmt ?? 0) - (open.paidAmt ?? 0))}`,
+                        label: `${dateTime(open.date)} · ${inr(open.rupeesDue)} due in rupees`,
                       }))}
                     />
                     <Rupees label="Amount (₹)" name="amt" max={returnDue} required />

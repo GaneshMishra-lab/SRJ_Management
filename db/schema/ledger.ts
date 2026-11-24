@@ -1,5 +1,5 @@
 import { entity, miscItem } from "../schema";
-import { auditTimestamps, date, grams, integer, pgTable, rupees, text, timestamp, uniqueIndex, uuid } from "./shared";
+import { auditTimestamps, date, grams, integer, pgTable, qty, rupees, text, timestamp, uniqueIndex, uuid } from "./shared";
 
 export const cashLedger = pgTable("cash_ledger", {
   ...auditTimestamps(),
@@ -90,7 +90,7 @@ export const miscTrade = pgTable("misc_trade", {
   type: text("type"),
   entity: uuid("entity").notNull().references(() => entity.id),
   item: uuid("item").notNull().references(()=> miscItem.id),
-  qty: integer("qty"),
+  qty: qty("qty"),
   unitPrice: rupees("unit_price"),
   amt: rupees("amt"),
   mode: text("mode"),

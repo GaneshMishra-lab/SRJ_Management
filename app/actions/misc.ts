@@ -10,7 +10,7 @@ import { parseDue } from "@/lib/due";
 import { resolveEntity } from "@/lib/entities";
 import { entryDate, fail, FormState, isUuid, num, text, UserError } from "@/lib/form";
 import { isCashMode, locationFor, recordCash } from "@/lib/ledger";
-import { round2 } from "@/lib/pricing";
+import { round2, round3 } from "@/lib/pricing";
 
 const UNITS = ["piece", "pair", "set", "gram"];
 
@@ -57,13 +57,13 @@ export async function addMiscTrade(_prev: FormState, formData: FormData): Promis
   const user = await getCurrentUser();
   const type = text(formData, "type");
   const item = text(formData, "item");
-  const qty = Math.trunc(num(formData, "qty"));
+  const qty = round3(num(formData, "qty"));
   const unitPrice = round2(num(formData, "unitPrice"));
   const mode = text(formData, "mode");
 
   if (type !== "purchase" && type !== "sale") return { error: "Choose purchase or sale." };
   if (!isUuid(item)) return { error: "Choose an item (add one first if there are none)." };
-  if (qty <= 0 || unitPrice <= 0) return { error: "Enter a whole quantity and a unit price." };
+  if (qty <= 0 || unitPrice <= 0) return { error: "Enter a quantity and a unit price." };
 
   const amt = round2(qty * unitPrice);
   // A purchase can be bought on the supplier's credit: "paid" is what was paid now, and left

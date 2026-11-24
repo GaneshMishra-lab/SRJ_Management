@@ -7,7 +7,7 @@ import { bc, bcPayment, lend, lendEntry, loan, loanEntry } from "@/db/schema/fin
 import { cashLedger, expense, miscTrade, miscTradePayment } from "@/db/schema/ledger";
 import {
   bill, billPayment, fineTrade, goldLoan, goldLoanPayment, itemOrder, itemOrderPayment, itemRepairing, itemRepairingPayment,
-  itemSale, itemSaleBill, itemSaleDetails, itemStock, itemType, langdiLedger, oldItem, oldItemPayment, supplierReturn, supplierReturnSettlement,
+  itemSale, itemSaleBill, itemSaleDetails, itemSaleMisc, itemStock, itemType, langdiLedger, oldItem, oldItemPayment, supplierReturn, supplierReturnSettlement,
 } from "@/db/schema/sales";
 import { istDate, istDayRange, parseDbDate } from "@/lib/format";
 import { cashBalances } from "@/lib/ledger";
@@ -107,7 +107,7 @@ async function getSales(start: string, end: string) {
   if (bills.length === 0) return [];
 
   const ids = bills.map((bill) => bill.id);
-  const [pieces, old, settled] = await Promise.all([
+  const [pieces, misc, old, settled] = await Promise.all([
     // A loose line (mani) has no stock piece: its weight is on the line and its metal is that of its type.
     db
       .select({
@@ -119,12 +119,20 @@ async function getSales(start: string, end: string) {
       .leftJoin(itemType, sql`${itemType.id} = coalesce(${itemStock.itemType}, ${itemSale.itemType})`)
       .where(inArray(itemSale.bill, ids))
       .orderBy(asc(itemSale.createdAt)),
+    // Misc items (stones) sold on the bill: their money goes under the misc-sale head, not the metal's.
+    db
+      .select({ id: itemSaleMisc.id, bill: itemSaleMisc.bill, qty: itemSaleMisc.qty, amt: itemSaleMisc.amt, name: miscItem.name, unit: miscItem.unit })
+      .from(itemSaleMisc)
+      .leftJoin(miscItem, eq(itemSaleMisc.item, miscItem.id))
+      .where(inArray(itemSaleMisc.bill, ids))
+      .orderBy(asc(itemSaleMisc.createdAt)),
     db.select({ id: oldItem.id, bill: oldItem.saleBill, metal: oldItem.metal, weight: oldItem.weight, amt: oldItem.amt }).from(oldItem).where(inArray(oldItem.saleBill, ids)),
     db.select({ bill: itemSaleDetails.sale, date: itemSaleDetails.date, amt: itemSaleDetails.amtPaid, mode: itemSaleDetails.mode }).from(itemSaleDetails).where(inArray(itemSaleDetails.sale, ids)),
   ]);
   return bills.map((bill) => ({
     ...bill,
     pieces: pieces.filter((piece) => piece.bill === bill.id).map((piece) => ({ ...piece, metal: metalOf(piece.stockMetal ?? piece.typeMetal) })),
+    misc: misc.filter((line) => line.bill === bill.id),
     old: old.filter((item) => item.bill === bill.id),
     settled: settled.filter((row) => row.bill === bill.id),
   }));
@@ -478,6 +486,10 @@ export async function getDay(day: string, heads: Head[]) {
     // most of the bill's value is in, should a bill ever mix the two.
     const value = (metal: string) => sum(sale.pieces.filter((piece) => piece.metal === metal));
     const billKind = `sale.${value("silver") > value("gold") ? "silver" : "gold"}`;
+    // The discount comes off that metal; on a bill of misc items alone, off the misc items.
+    const miscAmt = sum(sale.misc);
+    const discountOnMisc = sale.pieces.length === 0;
+    const miscNet = round2(miscAmt - (discountOnMisc ? sale.discount ?? 0 : 0));
     const write = (id: string, kind: string, flow: Entry["flow"], amt: number, more: Partial<Entry> = {}) => {
       if (amt <= 0) return;
       entries.push({
@@ -508,6 +520,13 @@ export async function getDay(day: string, heads: Head[]) {
           });
         });
       }
+      // Misc items each on their own line under the misc-sale head, less any discount they carry.
+      let off = round2(miscAmt - miscNet);
+      for (const line of sale.misc) {
+        const take = Math.min(off, line.amt ?? 0);
+        off = round2(off - take);
+        write(`misc:${line.id}`, "misc_sale", "in", round2((line.amt ?? 0) - take), { note: [line.qty, line.unit, line.name].filter(Boolean).join(" ") });
+      }
       for (const off of setOffs) write(off.id, off.kind, "out", off.amt, { tag: off.tag });
       // Old metal taken in exchange is old metal bought.
       for (const old of sale.old) write(old.id, `old.${metalOf(old.metal)}`, "out", old.amt ?? 0, { weight: old.weight, metal: oldMetalOf(old.metal), href: `/old-gold/${old.id}` });
@@ -516,7 +535,8 @@ export async function getDay(day: string, heads: Head[]) {
     // A cancelled bill is taken back off the page on the day it is cancelled: the sale, the money
     // held that it used (held again), the old metal handed back, and whatever was still to pay.
     if (onDay(sale.cancelledAt, day)) {
-      write("cancelled", billKind, "out", total, { tag: "cancelled" });
+      write("cancelled", billKind, "out", round2(total - miscNet), { tag: "cancelled" });
+      write("cancelled:misc", "misc_sale", "out", miscNet, { tag: "cancelled" });
       for (const off of setOffs) write(`${off.id}:back`, off.kind, "in", off.amt, { tag: "cancelled" });
       for (const old of sale.old) write(`${old.id}:back`, `old.${metalOf(old.metal)}`, "in", old.amt ?? 0, { weight: old.weight, metal: oldMetalOf(old.metal), tag: "refund", href: `/old-gold/${old.id}` });
       write("due:cancelled", "sale_due", "in", round2(unsettled - sum(money)), { tag: "cancelled" });

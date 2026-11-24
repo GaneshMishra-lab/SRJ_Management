@@ -113,6 +113,27 @@
       "when": 1794146121423,
       "tag": "0015_langdi_purity_cut",
       "breakpoints": true
+    },
+    {
+      "idx": 16,
+      "version": "7",
+      "when": 1795362768881,
+      "tag": "0016_misc_on_sale_bill",
+      "breakpoints": true
+    },
+    {
+      "idx": 17,
+      "version": "7",
+      "when": 1795505257948,
+      "tag": "0017_purchase_two_balances",
+      "breakpoints": true
+    },
+    {
+      "idx": 18,
+      "version": "7",
+      "when": 1795506146489,
+      "tag": "0018_purchase_adjustment",
+      "breakpoints": true
     }
   ]
 }

@@ -6,7 +6,11 @@ import { entity, miscItem, users } from "@/db/schema/entities";
 import { bc, entityBalance, lend, lendEntry, loan, loanEntry } from "@/db/schema/finance";
 import { miscTrade } from "@/db/schema/ledger";
 import { bill, fineTrade, goldLoan, itemApproval, itemOrder, itemRepairing, itemSaleBill, itemStock, itemType, oldItem, supplierReturn } from "@/db/schema/sales";
-import { Card, DataTable, Empty, PageHeader, Stats, StatusBadge } from "@/components/ui";
+import { Card, DataTable, DateField, Empty, Field, PageHeader, SelectField, Stats, StatusBadge } from "@/components/ui";
+import { ActionForm } from "@/components/ActionForm";
+import { takeBackFineHeld } from "@/app/actions/purchases";
+import { billPosition, dueText } from "@/lib/purchase-calc";
+import { fineHeld } from "@/lib/purchase-bill";
 import { getCurrentUser } from "@/lib/dal";
 import { isUuid } from "@/lib/form";
 import { dateOnly, grams, inr } from "@/lib/format";
@@ -75,6 +79,7 @@ export default async function PartyPage({ params }: { params: Promise<{ id: stri
     db.select().from(fineTrade).where(eq(fineTrade.entity, id)).orderBy(desc(fineTrade.date)),
   ]);
 
+  const held = await fineHeld(db, id);
   const totals = balance ? partyTotals(balance) : { owesShop: 0, shopOwes: 0 };
   const loanAccount = loanAccounts[0] && { id: loanAccounts[0].id, balance: accountBalance(loanAccounts) };
   const lendAccount = lendAccounts[0] && { id: lendAccounts[0].id, balance: accountBalance(lendAccounts) };
@@ -214,15 +219,44 @@ export default async function PartyPage({ params }: { params: Promise<{ id: stri
       head={["Date", "Metal", "Fine", "Bill", "Paid", "Due"]}
       right={[2, 3, 4, 5]}
       empty=""
-      rows={bills.map((purchase) => [
-        <Link key="d" href={`/purchases/${purchase.id}`}>{dateOnly(purchase.date)}</Link>,
-        `${purchase.metal ?? ""} ${purchase.standard ?? ""}`.trim() || "-",
-        grams(purchase.fine),
-        inr(purchase.billAmt),
-        inr(purchase.paidAmt),
-        <span key="u" className={due(purchase.billAmt, purchase.paidAmt) > 0 ? "text-bad" : ""}>{inr(due(purchase.billAmt, purchase.paidAmt))}</span>,
-      ])}
+      rows={bills.map((purchase) => {
+        const at = billPosition(purchase);
+        return [
+          <Link key="d" href={`/purchases/${purchase.id}`}>{dateOnly(purchase.date)}</Link>,
+          `${purchase.metal ?? ""} ${purchase.standard ?? ""}`.trim() || "-",
+          grams(purchase.fine),
+          at.rate ? inr(purchase.billAmt) : "Rate pending",
+          [at.cash ? inr(at.cash) : null, at.finePaid ? grams(at.finePaid) : null].filter(Boolean).join(" + ") || inr(0),
+          <span key="u" className={at.open ? "text-bad" : ""}>{dueText(at)}</span>,
+        ];
+      })}
     />,
+  });
+
+  // Fine given to this supplier beyond their bills, which they hold for the shop.
+  if (held.length) sections.push({
+    key: "fine-held",
+    title: "Fine held for the shop",
+    hint: "Given beyond what a bill owed, or left over when a bill was corrected. Use it on one of their bills from the bill's page, or take it back here.",
+    table: (
+      <div className="space-y-4">
+        <DataTable
+          head={["Metal", "Standard", "Held"]}
+          right={[2]}
+          empty=""
+          rows={held.map((row) => [row.metal, row.standard, grams(row.weight)])}
+        />
+        <Card title="Supplier hands fine back">
+          <ActionForm action={takeBackFineHeld.bind(null, id)} submitLabel="Take fine back into stock" tone="secondary">
+            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+              <SelectField label="Fine handed back" name="held" options={held.map((row) => ({ value: `${row.metal}|${row.standard}`, label: `${row.metal} ${row.standard} (${grams(row.weight)} held)` }))} />
+              <Field label="Weight (g)" name="weight" type="number" step="0.001" min="0.001" max={held[0].weight} required />
+            </div>
+            <DateField />
+          </ActionForm>
+        </Card>
+      </div>
+    ),
   });
 
   if (returns.length) sections.push({

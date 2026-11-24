@@ -10,6 +10,8 @@ import { purchaseFormData, saleFormData } from "@/lib/bill-forms";
 import { getCurrentUser } from "@/lib/dal";
 import { dateOnly, inr, istDate } from "@/lib/format";
 import { round2 } from "@/lib/pricing";
+import { billPosition, dueText } from "@/lib/purchase-calc";
+import { billOpen } from "@/lib/purchase-bill";
 
 // What the day book's popup needs to choose from when it makes one of the app's own records:
 // the people the app knows, and the open bills, loans, orders and repairs money can be put against.
@@ -62,7 +64,7 @@ export async function loadFormLists(): Promise<FormLists> {
     db.select({ bill, name: entity.name })
       .from(bill)
       .leftJoin(entity, eq(bill.supplier, entity.id))
-      .where(sql`coalesce(${bill.billAmt}, 0) > coalesce(${bill.paidAmt}, 0)`)
+      .where(billOpen)
       .orderBy(desc(bill.date)),
     db.select({ order: itemOrder, name: entity.name })
       .from(itemOrder)
@@ -90,7 +92,7 @@ export async function loadFormLists(): Promise<FormLists> {
     sales: sales.map(({ bill: sale, name }) => ({ id: sale.id, label: parts(name, dateOnly(sale.date), inr(due(sale.totalAmt, sale.paidAmt))) })),
     bills: bills.map(({ bill: owed, name }) => ({
       id: owed.id,
-      label: parts(name, dateOnly(owed.date), owed.metal, inr(due(owed.billAmt, owed.paidAmt))),
+      label: parts(name, dateOnly(owed.date), owed.metal, dueText(billPosition(owed))),
       metal: owed.metal === "Silver" ? "silver" as const : "gold" as const,
     })),
     orders: orders.map(({ order, name }) => ({ id: order.id, label: parts(order.name, name, order.metal) })),

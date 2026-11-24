@@ -1,0 +1,1 @@
+ALTER TABLE "bill" ADD COLUMN "adjustment" numeric(14, 2);

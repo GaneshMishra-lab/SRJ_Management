@@ -7,6 +7,7 @@ import { miscTrade } from "@/db/schema/ledger";
 import { bill, goldLoan, itemRepairing, itemSaleBill, oldItem, supplierReturn, supplierReturnSettlement } from "@/db/schema/sales";
 import { dateOnly, grams, parseDbDate } from "@/lib/format";
 import { round2 } from "@/lib/pricing";
+import { billPosition, MILLIGRAM } from "@/lib/purchase-calc";
 
 // Everything owed to the shop and by it, whatever screen it was made on: plain loans and
 // borrowings, and the unpaid part of bills, repairs, gold loans and the rest. Each line opens the
@@ -23,6 +24,7 @@ export type Due = {
   due: number; // what is still unpaid
   href: string;
   remindOn?: string | null; // a plain account's reminder day, if one is set
+  open?: boolean; // still owing though due is 0: a purchase bill with only fine left, rate not fixed
 };
 
 // What is left of a running account: everything given or taken, less the repayments.
@@ -34,7 +36,7 @@ const advancedOf = (amt: typeof loanEntry.amt | typeof lendEntry.amt, type: type
 const unpaid = (amt: number | null, paid: number | null) => round2((amt ?? 0) - (paid ?? 0));
 const newestFirst = (a: Due, b: Due) => (b.date ? parseDbDate(b.date).getTime() : 0) - (a.date ? parseDbDate(a.date).getTime() : 0);
 // A plain account is listed even when nothing is left on it, so that its history can be opened.
-const outstanding = (groups: Due[][], plain: Due[]) => [...plain.sort(newestFirst), ...groups.flatMap((rows) => rows.filter((row) => row.due > 0).sort(newestFirst))];
+const outstanding = (groups: Due[][], plain: Due[]) => [...plain.sort(newestFirst), ...groups.flatMap((rows) => rows.filter((row) => row.open ?? row.due > 0).sort(newestFirst))];
 
 export async function getDues() {
   const [loans, sales, repairs, goldLoans, returns, lends, bills, oldItems, misc] = await Promise.all([
@@ -74,7 +76,10 @@ export async function getDues() {
       .leftJoin(lendEntry, eq(lendEntry.lend, lend.id))
       .groupBy(lend.id, entity.name),
     db
-      .select({ id: bill.id, party: entity.name, date: bill.date, metal: bill.metal, dueDate: bill.dueDate, amt: bill.billAmt, paid: bill.paidAmt })
+      .select({
+        id: bill.id, party: entity.name, date: bill.date, metal: bill.metal, dueDate: bill.dueDate, amt: bill.billAmt, paid: bill.paidAmt,
+        billAmt: bill.billAmt, paidAmt: bill.paidAmt, rate: bill.rate, fine: bill.fine, labour: bill.labour, adjustment: bill.adjustment, finePaid: bill.finePaid,
+      })
       .from(bill)
       .leftJoin(entity, eq(bill.supplier, entity.id)),
     // Old metal bought outright; what came on a sale bill, an order or a defaulted pledge was never to be paid for.
@@ -109,7 +114,15 @@ export async function getDues() {
 
   const owing = outstanding(
     [
-      bills.map((row) => ({ id: row.id, kind: "Purchase bill", party: row.party, date: row.date, detail: words(row.metal, payBy(row.dueDate)), amt: row.amt ?? 0, due: unpaid(row.amt, row.paid), href: `/purchases/${row.id}` })),
+      // A bill with no rate yet: its rupees are what is counted, and the fine it owes is told beside them.
+      bills.map((row) => {
+        const at = billPosition(row);
+        const fineOwed = at.ratePending && at.gramsLeft > MILLIGRAM ? `${grams(at.gramsLeft)} fine owed, rate not fixed` : null;
+        return {
+          id: row.id, kind: "Purchase bill", party: row.party, date: row.date, detail: words(row.metal, fineOwed, payBy(row.dueDate)),
+          amt: row.amt ?? 0, due: Math.max(0, at.rupeesDue), open: at.open, href: `/purchases/${row.id}`,
+        };
+      }),
       oldItems.map((row) => ({
         id: row.id, kind: "Old metal", party: row.party, date: row.date, detail: words(row.metal, row.weight !== null && grams(row.weight)),
         amt: row.amt ?? 0, due: unpaid(row.amt, row.paid), href: `/old-gold/${row.id}`,

@@ -13,7 +13,7 @@ export default async function EditSalePage({ params }: { params: Promise<{ id: s
   if (!isUuid(id)) notFound();
   const data = await saleEditData(id);
   if (!data) notFound();
-  const { bill, customers, pieces, loose, orders, bcs, held, rates, initial } = data;
+  const { bill, customers, pieces, loose, misc, orders, bcs, held, rates, initial } = data;
   const back = { href: `/sales/${id}`, label: "Bill" };
 
   if (bill.cancelledAt) {
@@ -33,6 +33,7 @@ export default async function EditSalePage({ params }: { params: Promise<{ id: s
         customers={customers}
         pieces={pieces}
         loose={loose}
+        misc={misc}
         rates={{ Gold: rates.Gold?.rate ?? null, Silver: rates.Silver?.rate ?? null }}
         orders={orders}
         bcs={bcs}

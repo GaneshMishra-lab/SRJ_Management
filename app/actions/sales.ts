@@ -18,6 +18,7 @@ import { moveAlsoPaid, parseSale, type SalePayload, unwriteSale, writeSale } fro
 function revalidateSales() {
   revalidatePath("/sales");
   revalidatePath("/inventory");
+  revalidatePath("/misc");
   revalidatePath("/orders");
   revalidatePath("/old-gold");
   revalidatePath("/bc");
@@ -35,12 +36,12 @@ export async function createSale(payload: SalePayload) {
   try {
     const sale = parseSale(payload);
     const saleId = await db.transaction(async (tx) => {
-      const { saleBill, lines, looseLines, advance, towardsOld } = await writeSale(tx, user.id, sale);
+      const { saleBill, lines, looseLines, misc, advance, towardsOld } = await writeSale(tx, user.id, sale);
       await logAudit(tx, user.id, {
         tableName: "item_sale_bill",
         recordId: saleBill.id,
         action: "insert",
-        newValues: { ...saleBill, lines, looseLines, advance, oldGold: sale.oldGold, bcs: sale.bcs, fromLend: sale.fromLend, towardsOld },
+        newValues: { ...saleBill, lines, looseLines, misc, advance, oldGold: sale.oldGold, bcs: sale.bcs, fromLend: sale.fromLend, towardsOld },
       });
       return saleBill.id;
     });
@@ -65,7 +66,7 @@ export async function editSale(saleId: string, payload: SalePayload, reason: str
     const sale = parseSale(payload);
     await db.transaction(async (tx) => {
       const undone = await unwriteSale(tx, saleId);
-      const { saleBill, lines, looseLines, advance } = await writeSale(tx, owner.id, sale, undone.rewrite);
+      const { saleBill, lines, looseLines, misc, advance } = await writeSale(tx, owner.id, sale, undone.rewrite);
       // Money towards earlier dues paid along with the bill moves with the bill's payment day.
       if (istDate(parseDbDate(sale.paidOn)) !== istDate(parseDbDate(undone.bill.date ?? undone.bill.createdAt))) {
         await moveAlsoPaid(tx, undone.alsoPaid, sale.paidOn);
@@ -75,7 +76,7 @@ export async function editSale(saleId: string, payload: SalePayload, reason: str
         recordId: saleId,
         action: "update",
         oldValues: undone.before,
-        newValues: { ...saleBill, lines, looseLines, advance, oldGold: sale.oldGold, bcs: sale.bcs, fromLend: sale.fromLend, paidAmt: sale.paidAmt, paidOn: sale.paidOn, edited: reason.trim() },
+        newValues: { ...saleBill, lines, looseLines, misc, advance, oldGold: sale.oldGold, bcs: sale.bcs, fromLend: sale.fromLend, paidAmt: sale.paidAmt, paidOn: sale.paidOn, edited: reason.trim() },
       });
     });
 

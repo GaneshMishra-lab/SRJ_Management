@@ -139,7 +139,7 @@ export async function editLoanEntry(kind: "given" | "taken", entryId: string, _p
   try {
     accountId = await db.transaction(async (tx) => {
       const { entry, account, sourceTable } = await lockedEntry(tx, kind, entryId);
-      if (!isTypedLoanEntry(entry.mode)) throw new UserError("This line was written by a sale bill or a BC. Correct it there.");
+      if (!isTypedLoanEntry(entry.mode)) throw new UserError("This line was written by a sale bill, a BC or a purchase bill. Correct it there.");
       // An opening balance moved no cash and stays that way; the others may switch between cash and online.
       const mode = entry.mode === "opening" ? "opening" : text(formData, "mode");
       if (mode !== "opening" && !isCashMode(mode)) throw new UserError("Choose cash or online.");
@@ -188,7 +188,7 @@ export async function deleteLoanEntry(kind: "given" | "taken", entryId: string):
   try {
     await db.transaction(async (tx) => {
       const { entry, account, sourceTable } = await lockedEntry(tx, kind, entryId);
-      if (!isTypedLoanEntry(entry.mode)) throw new UserError("This line was written by a sale bill or a BC. Undo it there.");
+      if (!isTypedLoanEntry(entry.mode)) throw new UserError("This line was written by a sale bill, a BC or a purchase bill. Undo it there.");
       if (!mayCorrect(user.role, entry.date)) throw new UserError("Only the owner can remove an entry of an earlier day.");
       if (kind === "given") await tx.delete(loanEntry).where(eq(loanEntry.id, entryId));
       else await tx.delete(lendEntry).where(eq(lendEntry.id, entryId));

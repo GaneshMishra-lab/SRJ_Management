@@ -2,7 +2,7 @@ import { auditTimestamps, date, integer, pct, pgTable, pgView, rupees, text, tim
 import { sql } from "drizzle-orm";
 
 import { entity } from "./entities";
-import { itemSaleBill } from "./sales";
+import { billPayment, itemSaleBill } from "./sales";
 
 // loan: cash the shop gave. One running account per entity.
 export const loan = pgTable("loan", {
@@ -21,8 +21,11 @@ export const loanEntry = pgTable("loan_entry", {
   date: timestamp("date", { mode: "string" }),
   type: text("type"), // given, repayment
   amt: rupees("amt"),
+  // cash, online, opening; no cash moves for purchase_excess (a supplier was paid beyond a
+  // corrected purchase bill) and purchase (that money used on one of their bills, a repayment)
   mode: text("mode"),
   note: text("note"), // what the money was for, e.g. "Ram wedding" or "tops 1.31 g"
+  billPayment: uuid("bill_payment").references(() => billPayment.id), // for purchase_excess and purchase
 });
 
 // lend: cash the shop took. One running account per entity. A customer's deposit (money left

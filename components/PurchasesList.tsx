@@ -6,7 +6,7 @@ import { ChevronRight, Plus } from "lucide-react";
 import { matches, RowLink, SearchField, Segmented } from "@/components/controls";
 import { Empty, PageHeader, StatusBadge } from "@/components/ui";
 import type { DueStatus } from "@/lib/due";
-import { inr } from "@/lib/format";
+import { grams, inr } from "@/lib/format";
 import { btn, rowClass, tableWrapClass, tdClass, thClass } from "@/lib/styles";
 
 type Metal = "Gold" | "Silver";
@@ -16,8 +16,13 @@ export type PurchaseRow = {
   date: string;
   supplier: string;
   metal: string | null;
-  billAmt: number | null;
+  billAmt: number | null; // empty while the rate is not fixed
   paidAmt: number | null;
+  open: boolean;
+  ratePending: boolean;
+  due: string; // what is left, as said: rupees, or grams and rupees while the rate is not fixed
+  dueRupees: number;
+  dueGrams: number; // fine still owed on a bill with no rate yet
   dueOn: string | null; // the day the supplier's credit runs out, as shown
   credit: DueStatus; // how the unpaid balance stands against it
   toLabel: number;
@@ -28,10 +33,11 @@ export function PurchasesList({ rows }: { rows: PurchaseRow[] }) {
   const [query, setQuery] = useState("");
 
   const ofMetal = rows.filter((row) => row.metal === metal);
-  const listed = ofMetal.map((row) => ({ ...row, status: (row.paidAmt ?? 0) >= (row.billAmt ?? 0) ? ("Paid" as const) : ("Pending" as const) }));
-  const shown = listed.filter((row) => matches(query, row.date, row.supplier, row.metal, row.status, row.billAmt, row.paidAmt, row.dueOn, row.credit?.label));
+  const listed = ofMetal.map((row) => ({ ...row, status: row.open ? ("Pending" as const) : ("Paid" as const) }));
+  const shown = listed.filter((row) => matches(query, row.date, row.supplier, row.metal, row.status, row.billAmt, row.paidAmt, row.dueOn, row.credit?.label, row.ratePending ? "rate pending" : null));
   const total = shown.reduce((sum, row) => sum + (row.billAmt ?? 0), 0);
-  const due = shown.reduce((sum, row) => sum + Math.max(0, (row.billAmt ?? 0) - (row.paidAmt ?? 0)), 0);
+  const due = shown.reduce((sum, row) => sum + row.dueRupees, 0);
+  const dueGrams = shown.reduce((sum, row) => sum + row.dueGrams, 0);
   const overdue = shown.filter((row) => row.credit?.tone === "bad").length;
 
   return (
@@ -54,7 +60,7 @@ export function PurchasesList({ rows }: { rows: PurchaseRow[] }) {
                 <th className={thClass}>Supplier</th>
                 <th className={thClass}>Metal</th>
                 <th className={`${thClass} text-right`}>Bill amount</th>
-                <th className={`${thClass} text-right`}>Paid</th>
+                <th className={`${thClass} text-right`}>Due</th>
                 <th className={thClass}>Due by</th>
                 <th className={thClass}>Status</th>
                 <th className={`${thClass} w-10`} aria-hidden="true" />
@@ -75,8 +81,8 @@ export function PurchasesList({ rows }: { rows: PurchaseRow[] }) {
                     </td>
                     <td className={`${tdClass} text-fg`}>{row.supplier}</td>
                     <td className={tdClass}>{row.metal ?? "-"}</td>
-                    <td className={`${tdClass} text-right tabular-nums text-fg`}>{inr(row.billAmt)}</td>
-                    <td className={`${tdClass} text-right tabular-nums`}>{inr(row.paidAmt)}</td>
+                    <td className={`${tdClass} text-right tabular-nums text-fg`}>{row.billAmt === null ? <span className="text-fg-3">Rate pending</span> : inr(row.billAmt)}</td>
+                    <td className={`${tdClass} text-right tabular-nums`}>{row.open ? row.due : inr(0)}</td>
                     <td className={`${tdClass} whitespace-nowrap`}>
                       {row.status === "Paid" || !row.dueOn ? <span className="text-fg-4">-</span> : (
                         <>
@@ -100,7 +106,7 @@ export function PurchasesList({ rows }: { rows: PurchaseRow[] }) {
         </div>
         <footer className="flex flex-wrap justify-between gap-x-6 gap-y-1 border-t border-line px-5 py-3 text-[13px] text-fg-3">
           <span>{shown.length} of {ofMetal.length} {metal.toLowerCase()} bills</span>
-          <span className="tabular-nums">{inr(total)} billed · {inr(due)} still to pay{overdue > 0 && <span className="text-bad"> · {overdue} overdue</span>}</span>
+          <span className="tabular-nums">{inr(total)} billed · {inr(due)} still to pay{dueGrams > 0.0005 && <> · {grams(dueGrams)} fine owed on bills with no rate</>}{overdue > 0 && <span className="text-bad"> · {overdue} overdue</span>}</span>
         </footer>
       </div>
     </div>

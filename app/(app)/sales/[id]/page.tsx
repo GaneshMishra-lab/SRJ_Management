@@ -2,10 +2,10 @@ import Link from "next/link";
 import { notFound } from "next/navigation";
 import { and, asc, eq, sql } from "drizzle-orm";
 import { db } from "@/db";
-import { entity } from "@/db/schema/entities";
+import { entity, miscItem } from "@/db/schema/entities";
 import { lendEntry } from "@/db/schema/finance";
 import { cashLedger } from "@/db/schema/ledger";
-import { itemSale, itemSaleBill, itemSaleDetails, itemStock, itemType } from "@/db/schema/sales";
+import { itemSale, itemSaleBill, itemSaleDetails, itemSaleMisc, itemStock, itemType } from "@/db/schema/sales";
 import { addSalePayment, cancelSale, discountSaleDue } from "@/app/actions/sales";
 import { ActionForm } from "@/components/ActionForm";
 import { RowLink } from "@/components/controls";
@@ -51,6 +51,14 @@ export default async function SaleBillPage({ params }: { params: Promise<{ id: s
     .leftJoin(itemType, sql`${itemType.id} = coalesce(${itemStock.itemType}, ${itemSale.itemType})`)
     .where(eq(itemSale.bill, id))
     .orderBy(asc(itemType.name), asc(itemStock.label));
+
+  // Misc items (stones and the like) sold on the bill, by quantity.
+  const miscLines = await db
+    .select({ id: itemSaleMisc.id, qty: itemSaleMisc.qty, unitPrice: itemSaleMisc.unitPrice, amt: itemSaleMisc.amt, name: miscItem.name, unit: miscItem.unit })
+    .from(itemSaleMisc)
+    .innerJoin(miscItem, eq(itemSaleMisc.item, miscItem.id))
+    .where(eq(itemSaleMisc.bill, id))
+    .orderBy(asc(itemSaleMisc.createdAt));
 
   const payments = await db.select().from(itemSaleDetails).where(eq(itemSaleDetails.sale, id)).orderBy(asc(itemSaleDetails.date));
   // The customer's सावकारी account, when money it held paid part of the bill.
@@ -117,8 +125,8 @@ export default async function SaleBillPage({ params }: { params: Promise<{ id: s
             <thead>
               <tr>
                 <th className={`${thClass} border-t`}>Piece</th>
-                <th className={`${thClass} border-t text-right`}>Weight</th>
-                <th className={`${thClass} border-t text-right`}>Rate /g</th>
+                <th className={`${thClass} border-t text-right`}>Weight / qty</th>
+                <th className={`${thClass} border-t text-right`}>Rate</th>
                 <th className={`${thClass} border-t text-right`}>Metal</th>
                 <th className={`${thClass} border-t text-right`}>Making</th>
                 <th className={`${thClass} border-t text-right`}>GST</th>
@@ -145,6 +153,20 @@ export default async function SaleBillPage({ params }: { params: Promise<{ id: s
                 </RowLink>
                 );
               })}
+              {miscLines.map((line) => (
+                <RowLink key={line.id} href="/misc" className={rowClass}>
+                  <td className={tdClass}>
+                    <Link href="/misc" className="font-medium text-fg">{line.name ?? "Misc item"}</Link>
+                    <span className="ml-2 text-fg-3">misc</span>
+                  </td>
+                  <td className={`${tdClass} text-right tabular-nums`}>{line.qty} {line.unit ?? ""}</td>
+                  <td className={`${tdClass} text-right tabular-nums`}>{inr(line.unitPrice)}{line.unit ? <span className="text-fg-3"> /{line.unit}</span> : null}</td>
+                  <td className={`${tdClass} text-right text-fg-3`}>-</td>
+                  <td className={`${tdClass} text-right text-fg-3`}>-</td>
+                  <td className={`${tdClass} text-right text-fg-3`}>-</td>
+                  <td className={`${tdClass} text-right text-fg tabular-nums`}>{inr(line.amt)}</td>
+                </RowLink>
+              ))}
             </tbody>
           </table>
         </div>

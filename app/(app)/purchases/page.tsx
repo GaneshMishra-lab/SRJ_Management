@@ -6,7 +6,7 @@ import { PurchasesList } from "@/components/PurchasesList";
 import { getCurrentUser } from "@/lib/dal";
 import { dueStatus } from "@/lib/due";
 import { dateOnly } from "@/lib/format";
-import { round2 } from "@/lib/pricing";
+import { billPosition, dueText } from "@/lib/purchase-calc";
 
 export default async function PurchasesPage() {
   await getCurrentUser();
@@ -18,6 +18,11 @@ export default async function PurchasesPage() {
       metal: bill.metal,
       billAmt: bill.billAmt,
       paidAmt: bill.paidAmt,
+      rate: bill.rate,
+      fine: bill.fine,
+      labour: bill.labour,
+      adjustment: bill.adjustment,
+      finePaid: bill.finePaid,
       dueDate: bill.dueDate,
       supplierName: entity.name,
       // items on the bill not yet labelled into stock
@@ -30,17 +35,25 @@ export default async function PurchasesPage() {
 
   return (
     <PurchasesList
-      rows={purchases.map((purchase) => ({
-        id: purchase.id,
-        date: dateOnly(purchase.date),
-        supplier: purchase.supplierName ?? "Unknown",
-        metal: purchase.metal,
-        billAmt: purchase.billAmt,
-        paidAmt: purchase.paidAmt,
-        dueOn: purchase.dueDate ? dateOnly(purchase.dueDate) : null,
-        credit: dueStatus(purchase.dueDate, round2((purchase.billAmt ?? 0) - (purchase.paidAmt ?? 0))),
-        toLabel: purchase.toLabel,
-      }))}
+      rows={purchases.map((purchase) => {
+        const at = billPosition(purchase);
+        return {
+          id: purchase.id,
+          date: dateOnly(purchase.date),
+          supplier: purchase.supplierName ?? "Unknown",
+          metal: purchase.metal,
+          billAmt: at.rate ? purchase.billAmt : null,
+          paidAmt: purchase.paidAmt,
+          open: at.open,
+          ratePending: at.ratePending,
+          due: dueText(at),
+          dueRupees: Math.max(0, at.rupeesDue),
+          dueGrams: at.ratePending ? Math.max(0, at.gramsLeft) : 0,
+          dueOn: purchase.dueDate ? dateOnly(purchase.dueDate) : null,
+          credit: dueStatus(purchase.dueDate, at.open ? Math.max(at.rupeesDue, 1) : 0),
+          toLabel: purchase.toLabel,
+        };
+      })}
     />
   );
 }

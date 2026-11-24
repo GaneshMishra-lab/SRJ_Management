@@ -7,6 +7,7 @@ import {
   integer,
   pct,
   pgTable,
+  qty,
   rupees,
   text,
   timestamp,
@@ -15,7 +16,7 @@ import {
 } from "./shared";
 import { sql } from "drizzle-orm";
 
-import { entity } from "./entities";
+import { entity, miscItem } from "./entities";
 import { bc } from "./finance";
 
 export const bill = pgTable("bill", {
@@ -25,9 +26,20 @@ export const bill = pgTable("bill", {
   date: timestamp("date", { mode: "string" }),
   metal: text("metal"), // Gold or Silver, never mixed on one bill
   standard: text("standard"), // 995, 999, 100
-  rate: rupees("rate"), // per gram of fine, fixed on the bill date
+  // Per gram of fine. Empty while the rate is not fixed yet: the bill then owes its fine in grams,
+  // and its making and extra charges in rupees, until a cash payment beyond those fixes the rate.
+  rate: rupees("rate"),
+  // A bill owes two things: fine, in grams of its standard, and labour (making and extra charges),
+  // in rupees. bill_amt and paid_amt are both kept in rupees from them by refreshBill (lib/purchase-bill):
+  //   bill_amt = labour + adjustment + fine × rate        paid_amt = cash paid + fine_paid × rate
+  // so that what is due is bill_amt − paid_amt; with no rate, both leave the fine out.
   billAmt: rupees("bill_amt"),
   fine: grams("fine"),
+  labour: rupees("labour"),
+  // Rupees put on or taken off the whole bill: minus for a round-off or discount the supplier
+  // allows, plus for a charge. Counted with the labour, so rupees pay it first like the labour.
+  adjustment: rupees("adjustment"),
+  finePaid: grams("fine_paid"), // fine and langdi given against the bill, in its standard
   paidAmt: rupees("paid_amt"),
   dueDate: date("due_date", { mode: "string" }), // the day the supplier's credit runs out; empty when none was agreed
 });
@@ -51,10 +63,36 @@ export const billPayment = pgTable("bill_payment", {
   id: uuid("id").defaultRandom().primaryKey(),
   date: timestamp("date", { mode: "string" }),
   bill: uuid("bill").references(() => bill.id),
-  amt: rupees("amt"), // always rupees; metal modes are valued at the bill rate
-  mode: text("mode"), // cash, online, fine, langdi, return_credit
-  fineWeight: grams("fine_weight"),
+  // Rupees paid, for cash, online, return_credit, loan (out of the supplier's loan account) and
+  // to_loan (negative: paid beyond the corrected bill, moved to that account). Empty for metal.
+  amt: rupees("amt"),
+  // cash, online, return_credit, loan, to_loan; fine, langdi, fine_balance (out of the fine the
+  // supplier holds of ours), fine_to_balance (negative: fine beyond the corrected bill, moved there)
+  mode: text("mode"),
+  fineWeight: grams("fine_weight"), // the metal handed over, in its own standard
   standard: text("standard"), // standard of the metal given
+  // For metal modes: the grams of the bill's own standard this takes off the fine owed. Set
+  // exactly when the row is a metal one; cash rows leave it empty.
+  fineCredit: grams("fine_credit"),
+});
+
+// Fine the shop has given a supplier beyond what a bill owed (a piece of bullion cannot be cut
+// to the milligram), or that came off a bill when it was corrected: the supplier holds it for the
+// shop. One bucket per metal and standard; what is held is the "owed" lines less the "settled" ones.
+export const supplierFineEntry = pgTable("supplier_fine_entry", {
+  ...auditTimestamps(),
+  id: uuid("id").defaultRandom().primaryKey(),
+  date: timestamp("date", { mode: "string" }),
+  supplier: uuid("supplier").notNull().references(() => entity.id),
+  metal: text("metal").notNull(),
+  standard: text("standard").notNull(),
+  type: text("type").notNull(), // owed (the supplier holds more), settled (less)
+  weight: grams("weight").notNull(), // in the standard above
+  // excess (given beyond a bill), edit (a corrected bill owed less), bill (used on a bill),
+  // returned (the supplier handed it back)
+  mode: text("mode").notNull(),
+  billPayment: uuid("bill_payment").references(() => billPayment.id),
+  note: text("note"),
 });
 
 export const itemOrder = pgTable("item_order", {
@@ -304,6 +342,18 @@ export const itemSale =pgTable("item_sale", {
   makingAmt: rupees("making_amt"),
   gst: rupees("gst"),
   amt: rupees("amt"),
+});
+
+// A misc item (a stone, say) sold on a sale bill alongside its metal: quantity × unit price, no GST.
+// It comes out of the misc item's stock while the bill stands.
+export const itemSaleMisc = pgTable("item_sale_misc", {
+  ...auditTimestamps(),
+  id: uuid("id").defaultRandom().primaryKey(),
+  bill: uuid("bill").notNull().references(() => itemSaleBill.id),
+  item: uuid("item").notNull().references(() => miscItem.id),
+  qty: qty("qty").notNull(),
+  unitPrice: rupees("unit_price").notNull(),
+  amt: rupees("amt").notNull(),
 });
 
 export const itemSaleDetails = pgTable("item_sale_details", {
