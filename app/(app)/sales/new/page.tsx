@@ -4,7 +4,8 @@ import { SaleForm } from "@/components/SaleForm";
 import { saleFormData } from "@/lib/bill-forms";
 import { getCurrentUser } from "@/lib/dal";
 import { dateOnly, inr, istDate } from "@/lib/format";
-import { btn, inputClass, linkClass } from "@/lib/styles";
+import { linkClass } from "@/lib/styles";
+import { BillDateForm, BillFilledProvider } from "@/components/BillDateForm";
 
 export default async function NewSalePage({
   searchParams,
@@ -23,6 +24,7 @@ export default async function NewSalePage({
   const stale = (["Gold", "Silver"] as const).filter((metal) => !rates[metal]?.isToday);
 
   return (
+    <BillFilledProvider>
     <div className="space-y-6">
       <PageHeader
         title="New sale"
@@ -30,11 +32,7 @@ export default async function NewSalePage({
         back={{ href: "/sales", label: "Sales" }}
       >
         {/* A sale written up later is billed on its own day, at that day's rates. Changing the day starts the bill afresh. */}
-        <form method="get" className="flex items-center gap-2" title="For a sale being entered later, set its date first: that day's rates are used, and changing the date clears the bill.">
-          <label htmlFor="bill-date" className="text-[13px] font-medium whitespace-nowrap text-fg-2">Bill date</label>
-          <input id="bill-date" name="date" type="date" defaultValue={day} max={today} className={`${inputClass} w-44`} />
-          <button type="submit" className={btn("secondary")}>Apply</button>
-        </form>
+        <BillDateForm key={day} day={day} today={today} />
       </PageHeader>
 
       {stale.length > 0 && (
@@ -59,5 +57,6 @@ export default async function NewSalePage({
         udhari={udhari}
       />
     </div>
+    </BillFilledProvider>
   );
 }

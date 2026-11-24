@@ -10,6 +10,7 @@ import { Card, Field, Notice, SelectField, SummaryRow } from "@/components/ui";
 import { NumField } from "@/components/controls";
 import { PieceSearch } from "@/components/PieceSearch";
 import { SearchPicker } from "@/components/SearchPicker";
+import { useReportBillFilled } from "@/components/BillDateForm";
 import { btn, iconButtonClass, linkClass } from "@/lib/styles";
 
 type Customer = { id: string; name: string | null; type: string | null };
@@ -193,6 +194,15 @@ export function SaleForm({
   // A corrected bill can be moved to another day; a new one takes the day it is entered on.
   const [billDay, setBillDay] = useState(start?.day ?? "");
   const [reason, setReason] = useState("");
+  // Lets the page's date picker warn before a date change wipes what has been entered.
+  useReportBillFilled(
+    !edit &&
+      Boolean(
+        customerId || newCustomerName.trim() || orderId || lines.length || looseLines.length || oldGold.length ||
+          miscLines.length || Object.keys(bcUse).length || discount || paidAmt,
+      ),
+  );
+
   const dayShown = edit ? billDay : date;
   const laterPaid = start?.laterPaid ?? 0;
 
