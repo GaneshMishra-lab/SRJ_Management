@@ -2,14 +2,15 @@
 
 import { and, eq } from "drizzle-orm";
 import { revalidatePath } from "next/cache";
+import { redirect } from "next/navigation";
 import { db } from "@/db";
 import { goldLoan, goldLoanPayment, oldItem } from "@/db/schema/sales";
 import { getCurrentUser, logAudit } from "@/lib/dal";
 import { resolveEntity, Tx } from "@/lib/entities";
 import { entryDate, fail, FormState, isUuid, num, text, UserError } from "@/lib/form";
-import { inr, istDate, parseDbDate } from "@/lib/format";
-import { loanFigures } from "@/lib/interest";
-import { isCashMode, locationFor, recordCash } from "@/lib/ledger";
+import { inr, istDate, istTime, parseDbDate } from "@/lib/format";
+import { isMovablePayment, loanFigures } from "@/lib/interest";
+import { isCashMode, locationFor, mayCorrect, recordCash, rewriteCash } from "@/lib/ledger";
 import { round2, round3 } from "@/lib/pricing";
 
 function revalidateLoans(id?: string) {
@@ -231,4 +232,41 @@ export async function defaultGoldLoan(id: string, _prev: FormState, formData: Fo
   revalidateLoans(id);
   revalidatePath("/old-gold");
   return { success: "Pledge moved to old metal." };
+}
+
+// Moves one payment line of an open girvi to the day (and time) it really happened, with its cash
+// ledger entry, so the day book of both days reads as if it had been typed right. Interest and
+// penalty follow from the new day. Today's lines anyone may move; an earlier day is the owner's.
+export async function moveGoldLoanPayment(id: string, paymentId: string, _prev: FormState, formData: FormData): Promise<FormState> {
+  const user = await getCurrentUser();
+  if (!isUuid(id) || !isUuid(paymentId)) return { error: "Payment not found." };
+
+  try {
+    await db.transaction(async (tx) => {
+      const [payment] = await tx.select().from(goldLoanPayment)
+        .where(and(eq(goldLoanPayment.id, paymentId), eq(goldLoanPayment.loan, id))).for("update");
+      if (!payment) throw new UserError("Payment not found.");
+      if (!isMovablePayment(payment.type)) throw new UserError("Only interest, principal, penalty and more-given lines can be moved.");
+
+      // Left as shown, the line keeps its exact moment.
+      const was = payment.date ? parseDbDate(payment.date) : null;
+      const clock = text(formData, "time");
+      const unchanged = was && text(formData, "date") === istDate(was) && (!clock || clock === istTime(was).slice(0, 5));
+      if (unchanged) return;
+      const date = entryDate(formData);
+      if (!mayCorrect(user.role, payment.date, date)) throw new UserError("Only the owner can move a payment of an earlier day, or to an earlier day.");
+
+      const { loan } = await loanPosition(tx, id, date);
+      if (loan.status !== "active") throw new UserError("This loan is closed. Its payments can no longer be moved.");
+
+      const [row] = await tx.update(goldLoanPayment).set({ date, updatedAt: new Date() }).where(eq(goldLoanPayment.id, paymentId)).returning();
+      await rewriteCash(tx, "gold_loan_payment", paymentId, { date });
+      await logAudit(tx, user.id, { tableName: "gold_loan_payment", recordId: paymentId, action: "update", oldValues: { date: payment.date }, newValues: { date: row.date } });
+    });
+  } catch (error) {
+    return fail(error, "Could not move the payment.");
+  }
+
+  revalidateLoans(id);
+  redirect(`/gold-loans/${id}`);
 }

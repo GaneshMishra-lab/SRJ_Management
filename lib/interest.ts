@@ -134,3 +134,7 @@ export function penaltyStartsOn(
   }
   return null;
 }
+
+// Girvi payment lines whose day may be corrected: money that really came in or went out on a day.
+// The discount and penalty changes are written at clearance, with the loan closed, and stay with it.
+export const isMovablePayment = (type: string | null) => ["interest", "principal", "penalty", "topup"].includes(type ?? "");

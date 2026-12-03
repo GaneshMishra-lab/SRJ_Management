@@ -1,4 +1,5 @@
 import Link from "next/link";
+import { Pencil } from "lucide-react";
 import { notFound } from "next/navigation";
 import { asc, eq } from "drizzle-orm";
 import { db } from "@/db";
@@ -9,12 +10,14 @@ import { ActionForm } from "@/components/ActionForm";
 import { ActionPanels } from "@/components/ActionPanels";
 import { Card, DateField, Field, linkClass, ModeField, PageHeader, Percent, Rupees, SelectField, Stats, StatusBadge } from "@/components/ui";
 import { getCurrentUser } from "@/lib/dal";
+import { mayCorrect } from "@/lib/ledger";
+import { iconButtonClass } from "@/lib/styles";
 import { isUuid } from "@/lib/form";
 import { dateOnly, dateTime, grams, inr, parseDbDate } from "@/lib/format";
-import { loanFigures, PENALTY_GRACE_MONTHS, penaltyStartsOn } from "@/lib/interest";
+import { isMovablePayment, loanFigures, PENALTY_GRACE_MONTHS, penaltyStartsOn } from "@/lib/interest";
 
 export default async function GoldLoanPage({ params }: { params: Promise<{ id: string }> }) {
-  await getCurrentUser();
+  const user = await getCurrentUser();
   const { id } = await params;
   if (!isUuid(id)) notFound();
 
@@ -142,9 +145,16 @@ export default async function GoldLoanPage({ params }: { params: Promise<{ id: s
         {payments.length === 0 ? <p className="text-sm text-fg-3">No payments yet.</p> : (
           <ul className="divide-y divide-line text-sm">
             {payments.map((payment) => (
-              <li key={payment.id} className="flex justify-between py-2">
+              <li key={payment.id} className="flex items-center justify-between gap-2 py-2">
                 <span className="text-fg-2">{dateTime(payment.date)} · {typeLabel(payment.type)}{payment.mode ? ` · ${payment.mode}` : ""}</span>
-                <span className="text-fg">{inr(payment.amt)}</span>
+                <span className="inline-flex items-center gap-1">
+                  <span className="text-fg">{inr(payment.amt)}</span>
+                  {active && isMovablePayment(payment.type) && mayCorrect(user.role, payment.date) && (
+                    <Link href={`/gold-loans/${id}/payment/${payment.id}`} aria-label="Change the date of this payment" title="Change the date of this payment" className={`-my-2 ${iconButtonClass} hover:text-fg`}>
+                      <Pencil className="h-4 w-4" aria-hidden="true" />
+                    </Link>
+                  )}
+                </span>
               </li>
             ))}
           </ul>
