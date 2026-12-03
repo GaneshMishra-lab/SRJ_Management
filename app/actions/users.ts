@@ -1,10 +1,10 @@
 "use server";
 
 import bcrypt from "bcryptjs";
-import { eq } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import { revalidatePath } from "next/cache";
 import { db } from "@/db";
-import { entity, users } from "@/db/schema/entities";
+import { entity, loginAttempt, users } from "@/db/schema/entities";
 import { logAudit, requireOwner } from "@/lib/dal";
 import { DEMO_MESSAGE, isDemo } from "@/lib/demo";
 
@@ -74,4 +74,41 @@ export async function setUserActive(userId: number, isActive: boolean) {
   }
 
   revalidatePath("/users");
+}
+
+// The owner sets a new password for a staff login. Any device the staff member is signed in on is
+// signed out, and a lock from wrong tries on that username is lifted.
+export async function changeStaffPassword(userId: number, _prev: StaffFormState, formData: FormData): Promise<StaffFormState> {
+  const owner = await requireOwner();
+  if (isDemo) return { error: DEMO_MESSAGE };
+
+  const password = String(formData.get("password") ?? "");
+  const confirm = String(formData.get("confirm") ?? "");
+  if (password.length < 8) return { error: "Password must be at least 8 characters." };
+  if (password !== confirm) return { error: "The two passwords do not match." };
+
+  const [staff] = await db.select({ role: users.role, username: users.username, entity: users.entity })
+    .from(users).where(eq(users.id, userId));
+  if (!staff || staff.role !== "staff") return { error: "Only a staff login's password can be changed here." };
+
+  const passwordHash = await bcrypt.hash(password, 10);
+
+  await db.transaction(async (tx) => {
+    await tx.update(users)
+      // Whole seconds, as a session's sign-in time is kept in whole seconds.
+      .set({ passwordHash, sessionsValidFrom: sql`date_trunc('second', now())` })
+      .where(eq(users.id, userId));
+    await tx.delete(loginAttempt).where(eq(loginAttempt.username, staff.username));
+    if (staff.entity) {
+      await logAudit(tx, owner.id, {
+        tableName: "entity",
+        recordId: staff.entity,
+        action: "update",
+        newValues: { username: staff.username, passwordChanged: true },
+      });
+    }
+  });
+
+  revalidatePath("/users");
+  return { success: `Password changed for ${staff.username}. They are signed out everywhere.` };
 }

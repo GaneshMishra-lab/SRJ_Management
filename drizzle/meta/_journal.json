@@ -134,6 +134,13 @@
       "when": 1795506146489,
       "tag": "0018_purchase_adjustment",
       "breakpoints": true
+    },
+    {
+      "idx": 19,
+      "version": "7",
+      "when": 1796302002903,
+      "tag": "0019_login_lockout",
+      "breakpoints": true
     }
   ]
 }

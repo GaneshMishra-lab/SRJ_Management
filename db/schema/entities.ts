@@ -46,6 +46,8 @@ export const users = pgTable(
     entity: uuid("entity").references(() => entity.id),
     isActive: boolean("is_active").default(true).notNull(),
     createdAt: timestamp("created_at").defaultNow().notNull(),
+    // Set when the password is changed: a session signed in before this stops working.
+    sessionsValidFrom: timestamp("sessions_valid_from", { withTimezone: true }),
   },
   (table) => ({
     roleCheck: check(
@@ -54,6 +56,15 @@ export const users = pgTable(
     ),
   }),
 );
+
+// Wrong-password count per username typed at login, known or not, so a lock does not show
+// which usernames exist. Cleared on a good login or when the owner sets a new password.
+export const loginAttempt = pgTable("login_attempt", {
+  username: text("username").primaryKey(),
+  failures: integer("failures").default(0).notNull(),
+  lockedUntil: timestamp("locked_until", { withTimezone: true }),
+  lastFailedAt: timestamp("last_failed_at", { withTimezone: true }),
+});
 
 export const auditLog = pgTable(
   "audit_log",

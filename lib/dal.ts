@@ -1,7 +1,7 @@
 import "server-only";
 import { cache } from "react";
 import { redirect } from "next/navigation";
-import { and, eq } from "drizzle-orm";
+import { and, eq, isNull, lte, or } from "drizzle-orm";
 import { db } from "@/db";
 import { auditLog, users } from "@/db/schema/entities";
 import { readSession } from "@/lib/session";
@@ -21,7 +21,12 @@ export const getCurrentUser = cache(async () => {
       entity: users.entity,
     })
     .from(users)
-    .where(and(eq(users.id, session.userId), eq(users.isActive, true)));
+    .where(and(
+      eq(users.id, session.userId),
+      eq(users.isActive, true),
+      // A session from before the last password change no longer counts.
+      or(isNull(users.sessionsValidFrom), lte(users.sessionsValidFrom, new Date((session.iat ?? 0) * 1000))),
+    ));
 
   if (!user) redirect("/login");
   return user;

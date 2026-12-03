@@ -3,6 +3,7 @@ import { db } from "@/db";
 import { users } from "@/db/schema/entities";
 import { setUserActive } from "@/app/actions/users";
 import { StaffForm } from "@/components/StaffForm";
+import { StaffPasswordForm } from "@/components/StaffPasswordForm";
 import { Card, PageHeader, StatusBadge } from "@/components/ui";
 import { requireOwner } from "@/lib/dal";
 import { btn, rowClass, tableWrapClass, tdClass, thClass } from "@/lib/styles";
@@ -23,7 +24,7 @@ export default async function UsersPage() {
 
   return (
     <div className="space-y-6">
-      <PageHeader title="Users" subtitle="Create staff logins and switch them on or off." />
+      <PageHeader title="Users" subtitle="Create staff logins, change their passwords, and switch them on or off." />
 
       <Card title="New staff login">
         <StaffForm />
@@ -52,11 +53,14 @@ export default async function UsersPage() {
                   </td>
                   <td className={`${tdClass} text-right`}>
                     {user.id !== owner.id && (
-                      <form action={setUserActive.bind(null, user.id, !user.isActive)}>
-                        <button type="submit" className={btn("secondary", "sm")}>
-                          {user.isActive ? "Disable" : "Enable"}
-                        </button>
-                      </form>
+                      <div className="flex items-start justify-end gap-2">
+                        {user.role === "staff" && <StaffPasswordForm userId={user.id} />}
+                        <form action={setUserActive.bind(null, user.id, !user.isActive)}>
+                          <button type="submit" className={btn("secondary", "sm")}>
+                            {user.isActive ? "Disable" : "Enable"}
+                          </button>
+                        </form>
+                      </div>
                     )}
                   </td>
                 </tr>
