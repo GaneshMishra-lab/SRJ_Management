@@ -13,6 +13,7 @@ import {
   itemType,
   langdiLedger,
   oldItem,
+  saleReturn,
   supplierReturn,
   supplierReturnSettlement,
 } from "@/db/schema/sales";
@@ -65,10 +66,14 @@ export default async function StockPiecePage({ params }: { params: Promise<{ id:
 
   // A piece can be billed more than once if an earlier bill was cancelled.
   const sales = await db
-    .select({ billId: itemSaleBill.id, date: itemSaleBill.date, cancelledAt: itemSaleBill.cancelledAt, amt: itemSale.amt, customerName: entity.name })
+    .select({
+      billId: itemSaleBill.id, date: itemSaleBill.date, cancelledAt: itemSaleBill.cancelledAt, amt: itemSale.amt, customerName: entity.name,
+      returnedOn: saleReturn.date, returnCredit: saleReturn.amt, returnBill: saleReturn.againstBill,
+    })
     .from(itemSale)
     .innerJoin(itemSaleBill, eq(itemSale.bill, itemSaleBill.id))
     .leftJoin(entity, eq(itemSaleBill.customer, entity.id))
+    .leftJoin(saleReturn, eq(saleReturn.line, itemSale.id))
     .where(eq(itemSale.item, id))
     .orderBy(asc(itemSaleBill.createdAt));
 
@@ -189,6 +194,12 @@ export default async function StockPiecePage({ params }: { params: Promise<{ id:
     });
     if (sale.cancelledAt) {
       timeline.push({ when: sale.cancelledAt, text: "That sale bill was cancelled; the piece came back into stock" });
+    }
+    if (sale.returnBill) {
+      timeline.push({
+        when: sale.returnedOn,
+        text: <>Brought back by {sale.customerName ?? "the customer"} for a credit of {inr(sale.returnCredit)}; back in stock (<Link href={`/sales/${sale.returnBill}`} className={linkClass}>bill</Link>)</>,
+      });
     }
   }
   if (supplierRet) {

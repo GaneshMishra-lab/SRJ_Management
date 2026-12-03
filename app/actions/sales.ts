@@ -4,7 +4,7 @@ import { and, eq, inArray, isNull, sql } from "drizzle-orm";
 import { revalidatePath } from "next/cache";
 import { db } from "@/db";
 import { lendEntry } from "@/db/schema/finance";
-import { itemOrder, itemSale, itemSaleBill, itemSaleDetails, itemStock, oldItem } from "@/db/schema/sales";
+import { itemOrder, itemSale, itemSaleBill, itemSaleDetails, itemStock, oldItem, saleReturn } from "@/db/schema/sales";
 import { recordLoose } from "@/lib/loose";
 import { getCurrentUser, logAudit, requireOwner } from "@/lib/dal";
 import { entryDate, fail, FormState, isUuid, num, text, UserError } from "@/lib/form";
@@ -13,6 +13,7 @@ import { isCashMode, locationFor, recordCash } from "@/lib/ledger";
 import { round2 } from "@/lib/pricing";
 import { paySaleBill } from "@/lib/sale-payments";
 import { moveAlsoPaid, parseSale, type SalePayload, unwriteSale, writeSale } from "@/lib/sale-write";
+import { assertNotReturnedFrom } from "@/lib/sale-return";
 
 
 function revalidateSales() {
@@ -36,12 +37,12 @@ export async function createSale(payload: SalePayload) {
   try {
     const sale = parseSale(payload);
     const saleId = await db.transaction(async (tx) => {
-      const { saleBill, lines, looseLines, misc, advance, towardsOld } = await writeSale(tx, user.id, sale);
+      const { saleBill, lines, looseLines, misc, advance, towardsOld, returned } = await writeSale(tx, user.id, sale);
       await logAudit(tx, user.id, {
         tableName: "item_sale_bill",
         recordId: saleBill.id,
         action: "insert",
-        newValues: { ...saleBill, lines, looseLines, misc, advance, oldGold: sale.oldGold, bcs: sale.bcs, fromLend: sale.fromLend, towardsOld },
+        newValues: { ...saleBill, lines, looseLines, misc, advance, oldGold: sale.oldGold, bcs: sale.bcs, fromLend: sale.fromLend, towardsOld, returned },
       });
       return saleBill.id;
     });
@@ -66,7 +67,7 @@ export async function editSale(saleId: string, payload: SalePayload, reason: str
     const sale = parseSale(payload);
     await db.transaction(async (tx) => {
       const undone = await unwriteSale(tx, saleId);
-      const { saleBill, lines, looseLines, misc, advance } = await writeSale(tx, owner.id, sale, undone.rewrite);
+      const { saleBill, lines, looseLines, misc, advance, returned } = await writeSale(tx, owner.id, sale, undone.rewrite);
       // Money towards earlier dues paid along with the bill moves with the bill's payment day.
       if (istDate(parseDbDate(sale.paidOn)) !== istDate(parseDbDate(undone.bill.date ?? undone.bill.createdAt))) {
         await moveAlsoPaid(tx, undone.alsoPaid, sale.paidOn);
@@ -76,7 +77,7 @@ export async function editSale(saleId: string, payload: SalePayload, reason: str
         recordId: saleId,
         action: "update",
         oldValues: undone.before,
-        newValues: { ...saleBill, lines, looseLines, misc, advance, oldGold: sale.oldGold, bcs: sale.bcs, fromLend: sale.fromLend, paidAmt: sale.paidAmt, paidOn: sale.paidOn, edited: reason.trim() },
+        newValues: { ...saleBill, lines, looseLines, misc, advance, oldGold: sale.oldGold, bcs: sale.bcs, fromLend: sale.fromLend, paidAmt: sale.paidAmt, paidOn: sale.paidOn, returned, edited: reason.trim() },
       });
     });
 
@@ -172,6 +173,14 @@ export async function cancelSale(saleId: string, _prev: FormState, formData: For
       if (saleBill.date && istDate(parseDbDate(date)) < istDate(parseDbDate(saleBill.date))) {
         throw new UserError("A bill cannot be cancelled on a date before it was made.");
       }
+
+      // A bill tied to a returned piece is corrected with Edit bill, where the return is undone with it.
+      await assertNotReturnedFrom(tx, saleId);
+      const [tookBack] = await tx.select({ id: saleReturn.id }).from(saleReturn).where(eq(saleReturn.againstBill, saleId)).limit(1);
+      if (tookBack) throw new UserError("This bill took back a returned piece, so it cannot be cancelled. Use Edit bill to take the return off, or record the customer's change of mind as another return.");
+      const [paidByReturn] = await tx.select({ id: itemSaleDetails.id }).from(itemSaleDetails)
+        .where(and(eq(itemSaleDetails.sale, saleId), eq(itemSaleDetails.mode, "return"))).limit(1);
+      if (paidByReturn) throw new UserError("Credit for a returned piece paid part of this bill, so it cannot be cancelled. Edit the bill that took the piece back first.");
 
       // Old metal taken in exchange goes back to the customer, so it must still be in the vault.
       const exchanged = await tx.select().from(oldItem).where(eq(oldItem.saleBill, saleId));

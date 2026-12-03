@@ -25,7 +25,10 @@ const KINDS = {
 };
 
 // Lines that moved no cash: money held, spent on a sale bill, and given back when that bill was cancelled.
-const ON_A_BILL: Record<string, string> = { sale: "Used on a sale bill", sale_cancel: "Sale bill cancelled, held again" };
+const ON_A_BILL: Record<string, string> = {
+  sale: "Used on a sale bill", sale_cancel: "Sale bill cancelled, held again",
+  sale_return: "Credit for a returned piece", return: "Paid by a returned piece",
+};
 const INTO_BC: Record<string, string> = { bc: "Paid into a BC" };
 // Lines a purchase bill wrote, moving no cash: paid beyond a corrected bill, and that money used on a bill.
 const ON_A_PURCHASE: Record<string, string> = { purchase_excess: "Paid beyond a corrected purchase bill", purchase: "Used on a purchase bill" };
@@ -93,8 +96,8 @@ export default async function LoanAccountPage({ params }: { params: Promise<{ ki
             empty="No entries yet."
             rows={[...lines].reverse().map(({ entry, repayment, balance: after }) => [
               <span key="t" className="whitespace-nowrap">{dateTime(entry.date)}</span>,
-              "sale" in entry && entry.sale && ON_A_BILL[entry.mode ?? ""]
-                ? <Link key="e" href={`/sales/${entry.sale}`} className={linkClass}>{ON_A_BILL[entry.mode ?? ""]}</Link>
+              (("sale" in entry && entry.sale) || ("returnBill" in entry && entry.returnBill)) && ON_A_BILL[entry.mode ?? ""]
+                ? <Link key="e" href={`/sales/${"sale" in entry ? entry.sale : entry.returnBill}`} className={linkClass}>{ON_A_BILL[entry.mode ?? ""]}</Link>
                 : "billPayment" in entry && entry.billPayment && ON_A_PURCHASE[entry.mode ?? ""]
                 ? <span key="e"><Link href={`/purchases/${purchaseOf.get(entry.billPayment) ?? ""}`} className={linkClass}>{ON_A_PURCHASE[entry.mode ?? ""]}</Link>{entry.note ? <span className="block text-[13px] text-fg-3">{entry.note}</span> : null}</span>
                 : <span key="e"><span className="capitalize">{INTO_BC[entry.mode ?? ""] ?? entry.type}</span>{"note" in entry && entry.note ? <span className="block text-[13px] text-fg-3">{entry.note}</span> : null}</span>,

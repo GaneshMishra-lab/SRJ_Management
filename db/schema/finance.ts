@@ -26,6 +26,7 @@ export const loanEntry = pgTable("loan_entry", {
   mode: text("mode"),
   note: text("note"), // what the money was for, e.g. "Ram wedding" or "tops 1.31 g"
   billPayment: uuid("bill_payment").references(() => billPayment.id), // for purchase_excess and purchase
+  returnBill: uuid("return_bill").references(() => itemSaleBill.id), // for mode return: the sale bill whose returned piece paid this
 });
 
 // lend: cash the shop took. One running account per entity. A customer's deposit (money left

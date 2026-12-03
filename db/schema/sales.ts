@@ -362,8 +362,27 @@ export const itemSaleDetails = pgTable("item_sale_details", {
   sale: uuid("sale").references(() => itemSaleBill.id),
   date: timestamp("date", { mode: "string" }),
   amtPaid: rupees("amt_paid"),
-  mode: text("mode"), // cash, online, old_item, order_advance, bc, lend (money the shop held for the customer)
+  mode: text("mode"), // cash, online, old_item, order_advance, bc, lend (money the shop held for the customer), return
   bc: uuid("bc").references(() => bc.id), // the BC spent, for mode bc
+  // For mode return: the bill that took the piece back, whose credit paid this. It is this bill
+  // itself, or an earlier bill of the customer's that the credit paid off.
+  returnBill: uuid("return_bill").references(() => itemSaleBill.id),
+});
+
+// A line of an earlier sale bill that the customer brought back, set against a new bill
+// (against_bill). The earlier bill is not changed: its line is only marked returned by this row.
+// The piece goes back into stock, a loose line into its lot. amt is the credit given (at most what
+// was paid for the line) and gst the part of it that is GST reversed, for the credit note.
+export const saleReturn = pgTable("sale_return", {
+  ...auditTimestamps(),
+  id: uuid("id").defaultRandom().primaryKey(),
+  date: timestamp("date", { mode: "string" }),
+  line: uuid("line").notNull().unique().references(() => itemSale.id),
+  fromBill: uuid("from_bill").notNull().references(() => itemSaleBill.id),
+  againstBill: uuid("against_bill").notNull().references(() => itemSaleBill.id),
+  customer: uuid("customer").references(() => entity.id),
+  amt: rupees("amt").notNull(),
+  gst: rupees("gst").notNull(),
 });
 
 export const itemRepairing = pgTable("item_repairing", {
@@ -390,6 +409,7 @@ export const itemRepairingPayment = pgTable("item_repairing_payment", {
   date: timestamp("date", { mode: "string" }),
   amt: rupees("amt"),
   mode: text("mode"),
+  returnBill: uuid("return_bill").references(() => itemSaleBill.id), // for mode return: as on item_sale_details
 });
 
 export const fineTrade = pgTable("fine_trade", {

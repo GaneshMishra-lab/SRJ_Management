@@ -7,7 +7,7 @@ import { bc, bcPayment, lend, lendEntry, loan, loanEntry } from "@/db/schema/fin
 import { cashLedger, expense, miscTrade, miscTradePayment } from "@/db/schema/ledger";
 import {
   bill, billPayment, fineTrade, goldLoan, goldLoanPayment, itemOrder, itemOrderPayment, itemRepairing, itemRepairingPayment,
-  itemSale, itemSaleBill, itemSaleDetails, itemSaleMisc, itemStock, itemType, langdiLedger, oldItem, oldItemPayment, supplierReturn, supplierReturnSettlement,
+  itemSale, itemSaleBill, itemSaleDetails, itemSaleMisc, itemStock, itemType, langdiLedger, oldItem, oldItemPayment, saleReturn, supplierReturn, supplierReturnSettlement,
 } from "@/db/schema/sales";
 import { istDate, istDayRange, parseDbDate } from "@/lib/format";
 import { cashBalances } from "@/lib/ledger";
@@ -107,7 +107,7 @@ async function getSales(start: string, end: string) {
   if (bills.length === 0) return [];
 
   const ids = bills.map((bill) => bill.id);
-  const [pieces, misc, old, settled] = await Promise.all([
+  const [pieces, misc, old, settled, returned, returnPaid, returnLoans, returnRepairs, returnKept] = await Promise.all([
     // A loose line (mani) has no stock piece: its weight is on the line and its metal is that of its type.
     db
       .select({
@@ -127,7 +127,25 @@ async function getSales(start: string, end: string) {
       .where(inArray(itemSaleMisc.bill, ids))
       .orderBy(asc(itemSaleMisc.createdAt)),
     db.select({ id: oldItem.id, bill: oldItem.saleBill, metal: oldItem.metal, weight: oldItem.weight, amt: oldItem.amt }).from(oldItem).where(inArray(oldItem.saleBill, ids)),
-    db.select({ bill: itemSaleDetails.sale, date: itemSaleDetails.date, amt: itemSaleDetails.amtPaid, mode: itemSaleDetails.mode }).from(itemSaleDetails).where(inArray(itemSaleDetails.sale, ids)),
+    db.select({ bill: itemSaleDetails.sale, date: itemSaleDetails.date, amt: itemSaleDetails.amtPaid, mode: itemSaleDetails.mode, returnBill: itemSaleDetails.returnBill }).from(itemSaleDetails).where(inArray(itemSaleDetails.sale, ids)),
+    // Pieces brought back against the bill, and where their credit went besides the bill itself:
+    // the balances of earlier bills (their own first), the loan account, repairs, and सावकारी.
+    db
+      .select({
+        id: saleReturn.id, bill: saleReturn.againstBill, fromBill: saleReturn.fromBill, amt: saleReturn.amt,
+        looseWeight: itemSale.weight, netWeight: itemStock.netWeight, label: itemStock.label, stockMetal: itemStock.metal, name: itemType.name, typeMetal: itemType.metal,
+      })
+      .from(saleReturn)
+      .innerJoin(itemSale, eq(saleReturn.line, itemSale.id))
+      .leftJoin(itemStock, eq(itemSale.item, itemStock.id))
+      .leftJoin(itemType, sql`${itemType.id} = coalesce(${itemStock.itemType}, ${itemSale.itemType})`)
+      .where(inArray(saleReturn.againstBill, ids))
+      .orderBy(asc(saleReturn.createdAt)),
+    db.select({ bill: itemSaleDetails.returnBill, amt: itemSaleDetails.amtPaid }).from(itemSaleDetails)
+      .where(and(inArray(itemSaleDetails.returnBill, ids), sql`${itemSaleDetails.sale} <> ${itemSaleDetails.returnBill}`)),
+    db.select({ bill: loanEntry.returnBill, amt: loanEntry.amt }).from(loanEntry).where(inArray(loanEntry.returnBill, ids)),
+    db.select({ bill: itemRepairingPayment.returnBill, amt: itemRepairingPayment.amt }).from(itemRepairingPayment).where(inArray(itemRepairingPayment.returnBill, ids)),
+    db.select({ bill: lendEntry.sale, amt: lendEntry.amt }).from(lendEntry).where(and(inArray(lendEntry.sale, ids), eq(lendEntry.mode, "sale_return"))),
   ]);
   return bills.map((bill) => ({
     ...bill,
@@ -135,6 +153,13 @@ async function getSales(start: string, end: string) {
     misc: misc.filter((line) => line.bill === bill.id),
     old: old.filter((item) => item.bill === bill.id),
     settled: settled.filter((row) => row.bill === bill.id),
+    returned: returned.filter((row) => row.bill === bill.id).map((row) => ({ ...row, metal: metalOf(row.stockMetal ?? row.typeMetal) })),
+    returnUses: {
+      bills: returnPaid.filter((row) => row.bill === bill.id),
+      loans: returnLoans.filter((row) => row.bill === bill.id),
+      repairs: returnRepairs.filter((row) => row.bill === bill.id),
+      kept: returnKept.filter((row) => row.bill === bill.id),
+    },
   }));
 }
 
@@ -175,6 +200,15 @@ const lookups: Record<string, (ids: string[], day: string) => Promise<Found>> = 
       .leftJoin(entity, eq(itemSaleBill.customer, entity.id))
       .where(inArray(itemSaleDetails.id, ids));
     return found(rows, (row) => ({ kind: "sale_due_received", party: row.party, href: `/sales/${row.bill}`, written: onDay(row.billDate, day) }));
+  },
+  // Credit for a returned piece paid back to the customer: the bill's lines already tell it.
+  sale_return_refund: async (ids) => {
+    const rows = await db
+      .select({ id: itemSaleBill.id, party: entity.name })
+      .from(itemSaleBill)
+      .leftJoin(entity, eq(itemSaleBill.customer, entity.id))
+      .where(inArray(itemSaleBill.id, ids));
+    return found(rows, (row) => ({ kind: "sale_due_received", party: row.party, tag: "returned", href: `/sales/${row.id}`, written: true }));
   },
   // A cancelled bill: the money given back, which the lines of the cancellation already tell.
   item_sale_bill: async (ids) => {
@@ -481,7 +515,10 @@ export async function getDay(day: string, heads: Head[]) {
       { id: "lend", kind: "borrow_taken", amt: paidBy("lend"), tag: "fromLend" },
     ] as const;
     const money = sale.settled.filter((row) => isMoney(row.mode));
-    const unsettled = round2(total - sum(setOffs) - sum(sale.old));
+    // Credit for pieces brought back that went to this bill itself.
+    // (Credit from a piece returned on a later bill that paid this one is told on that bill's day.)
+    const fromOwnReturns = sum(sale.settled.filter((row) => row.mode === "return" && row.returnBill === sale.id));
+    const unsettled = round2(total - sum(setOffs) - sum(sale.old) - fromOwnReturns);
     // What is not a piece's own (discount, cancellation) is written under the head of the metal
     // most of the bill's value is in, should a bill ever mix the two.
     const value = (metal: string) => sum(sale.pieces.filter((piece) => piece.metal === metal));
@@ -531,6 +568,19 @@ export async function getDay(day: string, heads: Head[]) {
       // Old metal taken in exchange is old metal bought.
       for (const old of sale.old) write(old.id, `old.${metalOf(old.metal)}`, "out", old.amt ?? 0, { weight: old.weight, metal: oldMetalOf(old.metal), href: `/old-gold/${old.id}` });
       write("due", "sale_due", "out", round2(unsettled - sum(money.filter((row) => onDay(row.date, day)))));
+      // Pieces brought back: each written under its metal's purchase head, for the credit given.
+      // The credit's other side: this bill (above), earlier balances, सावकारी, or cash paid back
+      // (that cash ledger line is told here, by this minus line).
+      for (const piece of sale.returned) {
+        const name = [piece.name, piece.label].filter((part) => part !== null).join("#");
+        write(`ret:${piece.id}`, `sale_return.${piece.metal}`, "out", piece.amt ?? 0, {
+          tag: "returned", party: name || sale.party, note: name ? sale.party : null, weight: piece.netWeight ?? piece.looseWeight, href: `/sales/${piece.fromBill}`,
+        });
+      }
+      write("ret:bills", "sale_due_received", "in", sum(sale.returnUses.bills), { tag: "fromReturn" });
+      write("ret:loans", "loan_repaid", "in", sum(sale.returnUses.loans), { tag: "fromReturn" });
+      write("ret:repairs", "repair", "in", sum(sale.returnUses.repairs), { tag: "fromReturn" });
+      write("ret:kept", "borrow_taken", "in", sum(sale.returnUses.kept), { tag: "fromReturn" });
     }
     // A cancelled bill is taken back off the page on the day it is cancelled: the sale, the money
     // held that it used (held again), the old metal handed back, and whatever was still to pay.

@@ -29,6 +29,7 @@ import { closeEmptyLot, looseBalances, lotKey, lotTerms, recordLoose, WRITE_OFF_
 import { priceSaleLine, purityRate, round2, round3 } from "@/lib/pricing";
 import { miscBalances } from "@/lib/misc-stock";
 import { heldFor, payOldDues } from "@/lib/sale-payments";
+import { assertNotReturnedFrom, type ExcessTo, isExcessTo, prepareReturns, takeBack, undoReturns } from "@/lib/sale-return";
 
 // Writing a sale bill, for a new bill and for one being corrected. A correction first takes the
 // bill's own effects back out (unwriteSale), then writes it again under the same id (writeSale),
@@ -52,6 +53,10 @@ export type SalePayload = {
   bcs?: Array<{ bcId: string; amt: number }>;
   // Money the shop holds for the customer (their सावकारी account), spent on the bill.
   fromLend?: number;
+  // Lines of the customer's earlier bills brought back, and the credit given for each.
+  returns?: Array<{ lineId: string; amt: number }>;
+  // Where credit beyond this bill and what the customer owes goes: kept for them, or paid back.
+  returnExcess?: ExcessTo;
   discount: number;
   // What the customer pays now. Beyond what this bill needs, it pays what they already owe, oldest first.
   paidAmt: number;
@@ -121,12 +126,17 @@ export function parseSale(payload: SalePayload) {
   if (bcs.some((use) => !isUuid(use.bcId) || !(use.amt > 0)) || new Set(bcs.map((use) => use.bcId)).size !== bcs.length) {
     throw new UserError("A BC on this bill is not valid.");
   }
+  const returns = (payload.returns ?? []).map((row) => ({ lineId: row.lineId, amt: round2(row.amt) }));
+  if (returns.some((row) => !isUuid(row.lineId) || !(row.amt > 0)) || new Set(returns.map((row) => row.lineId)).size !== returns.length) {
+    throw new UserError("Each returned piece needs a credit above zero, once.");
+  }
+  const returnExcess: ExcessTo = isExcessTo(payload.returnExcess) ? payload.returnExcess : "lend";
   // The bill, old metal taken in and any payment made with it all carry the bill's own date.
   const date = entryDate(payload.date, payload.time);
   const paidOn = payload.paymentDate ? entryDate(payload.paymentDate) : date;
   if (parseDbDate(paidOn) < parseDbDate(date)) throw new UserError("The payment date cannot be before the bill date.");
 
-  return { ...payload, stockIds, loose, misc, discount, paidAmt, fromLend, oldGold, bcs, date, paidOn };
+  return { ...payload, stockIds, loose, misc, discount, paidAmt, fromLend, oldGold, bcs, returns, returnExcess, date, paidOn };
 }
 export type ParsedSale = ReturnType<typeof parseSale>;
 
@@ -136,7 +146,7 @@ export type Rewrite = { id: string; createdAt: Date; laterPaid: number; firstLat
 
 // Writes the bill and everything that goes with it. Returns the bill's id and what it set aside.
 export async function writeSale(tx: Tx, userId: number, sale: ParsedSale, rewrite?: Rewrite) {
-  const { stockIds, loose, misc, discount, paidAmt, fromLend, oldGold, bcs, date, paidOn } = sale;
+  const { stockIds, loose, misc, discount, paidAmt, fromLend, oldGold, bcs, returns, returnExcess, date, paidOn } = sale;
   const createdAt = rewrite?.createdAt;
   if (rewrite?.firstLater && parseDbDate(rewrite.firstLater) < parseDbDate(date)) {
     throw new UserError("A later payment on this bill was received before that date. Choose a bill date on or before it.");
@@ -287,13 +297,21 @@ export async function writeSale(tx: Tx, userId: number, sale: ParsedSale, rewrit
       ? `Advance, old metal, BC, money held and the ${inr(laterPaid)} paid later on this bill come to more than the bill total.`
       : "Advance, old metal, BC and money held together come to more than the bill total. Buy the old metal separately.");
   }
+  // Pieces brought back: their credit clears their own bills' balances first, then this bill; what
+  // is over goes to the customer's other dues and then is kept for them or paid back.
+  const ready = await prepareReturns(tx, customerId, date, returns, rewrite?.id);
+  const onBill = ready ? Math.min(ready.left, round2(totalAmt - setOff - laterPaid)) : 0;
+  const excess = ready ? round2(ready.left - onBill) : 0;
+  if (excess > 0 && paidAmt > 0) {
+    throw new UserError(`The returned pieces already cover this bill, with ${inr(excess)} over. Nothing is to be paid now.`);
+  }
   // The payment goes to this bill as far as it needs; the rest pays what the customer already owes.
-  const paidOnBill = Math.min(paidAmt, round2(totalAmt - setOff - laterPaid));
+  const paidOnBill = Math.min(paidAmt, round2(totalAmt - setOff - onBill - laterPaid));
   const towardsOld = round2(paidAmt - paidOnBill);
   if (rewrite && towardsOld > 0) {
     throw new UserError(`The amount paid is ${inr(towardsOld)} more than is due on this bill. Record money towards other dues on their own pages.`);
   }
-  const settled = round2(setOff + paidOnBill);
+  const settled = round2(setOff + onBill + paidOnBill);
 
   const values = { date, customer: customerId, order: sale.orderId ?? null, computedAmt, discount, totalAmt, paidAmt: round2(settled + laterPaid) };
   const [saleBill] = rewrite
@@ -342,6 +360,10 @@ export async function writeSale(tx: Tx, userId: number, sale: ParsedSale, rewrit
     await logAudit(tx, userId, { tableName: "old_item", recordId: row.id, action: "insert", newValues: row });
   }
 
+  const returned = ready
+    ? await takeBack(tx, userId, { ready, billId: saleBill.id, customerId, date, onBill, excess, excessTo: returnExcess, createdAt })
+    : null;
+
   if (paidOnBill > 0 && isCashMode(sale.mode)) {
     const [payment] = await tx.insert(itemSaleDetails).values({
       sale: saleBill.id,
@@ -366,7 +388,7 @@ export async function writeSale(tx: Tx, userId: number, sale: ParsedSale, rewrit
     if (left > 0) throw new UserError(`The payment is ${inr(left)} more than this bill and what the customer already owes.`);
   }
 
-  return { saleBill, lines, looseLines, misc, advance, towardsOld };
+  return { saleBill, lines, looseLines, misc, advance, towardsOld, returned };
 }
 
 // Rows written in the same moment as the bill (in one transaction, so at one database time).
@@ -382,12 +404,16 @@ export async function unwriteSale(tx: Tx, saleId: string) {
   const [bill] = await tx.select().from(itemSaleBill).where(eq(itemSaleBill.id, saleId)).for("update");
   if (!bill) throw new UserError("Sale bill not found.");
   if (bill.cancelledAt) throw new UserError("A cancelled bill cannot be edited.");
+  await assertNotReturnedFrom(tx, saleId);
   const createdAt = bill.createdAt;
+  // Pieces brought back on this bill go out again, and their credit comes off wherever it went.
+  const returnsUndone = await undoReturns(tx, saleId);
 
   const details = await tx.select().from(itemSaleDetails).where(eq(itemSaleDetails.sale, saleId));
+  // Credit from a piece returned on another bill that paid this one is a later payment: it stays.
   const withBill = await tx.select({ id: itemSaleDetails.id }).from(itemSaleDetails)
     .where(and(eq(itemSaleDetails.sale, saleId), or(
-      notInArray(itemSaleDetails.mode, ["cash", "online"]),
+      and(notInArray(itemSaleDetails.mode, ["cash", "online"]), or(isNull(itemSaleDetails.returnBill), eq(itemSaleDetails.returnBill, saleId))),
       sameMoment(itemSaleDetails.createdAt, saleId),
     )));
   const ownIds = new Set(withBill.map((row) => row.id));
@@ -472,7 +498,7 @@ export async function unwriteSale(tx: Tx, saleId: string) {
   return {
     bill,
     rewrite: { id: saleId, createdAt, laterPaid, firstLater } satisfies Rewrite,
-    before: { bill, lines, misc: miscLines, payments: own, lendUsed, oldMetal: exchanged },
+    before: { bill, lines, misc: miscLines, payments: own, lendUsed, oldMetal: exchanged, returns: returnsUndone },
     alsoPaid: { sale: otherBills.map((row) => row.id), loan: loans.map((row) => row.id), repair: repairs.map((row) => row.id) },
   };
 }

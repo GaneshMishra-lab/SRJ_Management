@@ -3,7 +3,7 @@ import { and, asc, eq, inArray, isNull, ne, sql } from "drizzle-orm";
 import { db } from "@/db";
 import { entity } from "@/db/schema/entities";
 import { lend, lendEntry, loan, loanEntry } from "@/db/schema/finance";
-import { bill, billPayment, itemOrder, itemPurchased, itemRepairing, itemSale, itemSaleBill, itemSaleDetails, itemSaleMisc, itemStock, itemType, looseStockLedger, oldItem } from "@/db/schema/sales";
+import { bill, billPayment, itemOrder, itemPurchased, itemRepairing, itemSale, itemSaleBill, itemSaleDetails, itemSaleMisc, itemStock, itemType, looseStockLedger, oldItem, saleReturn } from "@/db/schema/sales";
 import { billStandard, tiedToSupplier } from "@/lib/purchase-bill";
 import { istDate, istTime, parseDbDate } from "@/lib/format";
 import { listBcs } from "@/lib/bc";
@@ -13,11 +13,13 @@ import { getCurrentRates } from "@/lib/ledger";
 import { looseBalances, lotKey, type LooseLot } from "@/lib/loose";
 import { miscBalances } from "@/lib/misc-stock";
 import { round2, round3 } from "@/lib/pricing";
+import { RETURN_DAYS, returnableLines } from "@/lib/sale-return";
+import { cashLedger } from "@/db/schema/ledger";
 
 // What the sale and purchase bill forms choose from. Read here once, for the two places each
 // form is shown: its own page, and the day book's popup.
 
-export async function saleFormData(day: string) {
+export async function saleFormData(day: string, againstBill?: string) {
   const customers = await db
     .select({ id: entity.id, name: entity.name, type: entity.type })
     .from(entity)
@@ -108,9 +110,12 @@ export async function saleFormData(day: string) {
   const owed = new Map<string, number>();
   for (const row of owing([...billRows, ...loanRows, ...repairRows])) owed.set(row.customerId, round2((owed.get(row.customerId) ?? 0) + row.amt));
 
+  // Lines of earlier bills that can be brought back against this one.
+  const returnable = await returnableLines(day, againstBill);
+
   // A sale written up later is billed at its own day's rates.
   const rates = await getCurrentRates(day);
-  return { customers, pieces, loose, misc, orders, bcs, held: owing(heldRows), udhari: [...owed].map(([customerId, amt]) => ({ customerId, amt })), rates };
+  return { customers, pieces, loose, misc, orders, bcs, held: owing(heldRows), udhari: [...owed].map(([customerId, amt]) => ({ customerId, amt })), returnable, returnDays: RETURN_DAYS, rates };
 }
 
 export async function purchaseFormData() {
@@ -207,18 +212,21 @@ export async function saleEditData(id: string) {
   if (!bill) return null;
   const billAt = parseDbDate(bill.date ?? bill.createdAt);
   const day = istDate(billAt);
-  const lists = await saleFormData(day);
+  const lists = await saleFormData(day, id);
 
-  const [lines, miscLines, details, exchanged, lendUsed] = await Promise.all([
+  const [lines, miscLines, details, exchanged, lendUsed, returned, keptFromReturn, refund] = await Promise.all([
     db.select().from(itemSale).where(eq(itemSale.bill, id)).orderBy(asc(itemSale.createdAt)),
     db.select().from(itemSaleMisc).where(eq(itemSaleMisc.bill, id)).orderBy(asc(itemSaleMisc.createdAt)),
     db.select({
       detail: itemSaleDetails,
       // Paid along with the bill (written in the same moment), or received later.
-      withBill: sql<boolean>`${itemSaleDetails.mode} not in ('cash', 'online') or date_trunc('milliseconds', ${itemSaleDetails.createdAt}) = date_trunc('milliseconds', ${itemSaleBill.createdAt})`,
+      withBill: sql<boolean>`(${itemSaleDetails.mode} not in ('cash', 'online') and (${itemSaleDetails.returnBill} is null or ${itemSaleDetails.returnBill} = ${itemSaleDetails.sale})) or date_trunc('milliseconds', ${itemSaleDetails.createdAt}) = date_trunc('milliseconds', ${itemSaleBill.createdAt})`,
     }).from(itemSaleDetails).innerJoin(itemSaleBill, eq(itemSaleDetails.sale, itemSaleBill.id)).where(eq(itemSaleDetails.sale, id)),
     db.select().from(oldItem).where(eq(oldItem.saleBill, id)),
     db.select().from(lendEntry).where(and(eq(lendEntry.sale, id), eq(lendEntry.mode, "sale"))),
+    db.select().from(saleReturn).where(eq(saleReturn.againstBill, id)).orderBy(asc(saleReturn.createdAt)),
+    db.select().from(lendEntry).where(and(eq(lendEntry.sale, id), eq(lendEntry.mode, "sale_return"))),
+    db.select().from(cashLedger).where(and(eq(cashLedger.sourceTable, "sale_return_refund"), eq(cashLedger.sourceId, id))),
   ]);
   const own = details.filter((row) => row.withBill).map((row) => row.detail);
   const later = details.filter((row) => !row.withBill).map((row) => row.detail);
@@ -323,6 +331,18 @@ export async function saleEditData(id: string) {
     time: istTime(billAt).slice(0, 5),
     paymentDate: paidOn !== day ? paidOn : "",
     laterPaid: round2(later.reduce((sum, row) => sum + (row.amtPaid ?? 0), 0)),
+    returns: returned.map((row) => ({ lineId: row.line, amt: row.amt })),
+    // Credit over: kept as सावकारी unless it was paid back.
+    returnExcess: keptFromReturn.length === 0 && refund[0] ? (refund[0].location === "vault" ? "cash" as const : "online" as const) : "lend" as const,
   };
-  return { bill, ...lists, pieces, loose, misc, orders, bcs, held, initial };
+  // A piece on this bill returned on a later one: the bill is corrected only after that one.
+  const [returnedFrom] = await db.select({ date: saleReturn.date, againstBill: saleReturn.againstBill }).from(saleReturn).where(eq(saleReturn.fromBill, id)).limit(1);
+  // The earlier bills' balances as they were before this bill's credit paid them.
+  const paidByThis = await db.select({ sale: itemSaleDetails.sale, amt: itemSaleDetails.amtPaid }).from(itemSaleDetails)
+    .where(and(eq(itemSaleDetails.returnBill, id), ne(itemSaleDetails.sale, id)));
+  const returnable = lists.returnable.map((row) => ({
+    ...row,
+    billDue: round2(row.billDue + paidByThis.filter((paid) => paid.sale === row.billId).reduce((sum, paid) => sum + (paid.amt ?? 0), 0)),
+  }));
+  return { bill, ...lists, pieces, loose, misc, orders, bcs, held, returnable, returnedFrom: returnedFrom ?? null, initial };
 }

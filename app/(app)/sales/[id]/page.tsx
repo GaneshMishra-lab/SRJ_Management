@@ -1,11 +1,11 @@
 import Link from "next/link";
 import { notFound } from "next/navigation";
-import { and, asc, eq, sql } from "drizzle-orm";
+import { and, asc, eq, ne, sql } from "drizzle-orm";
 import { db } from "@/db";
 import { entity, miscItem } from "@/db/schema/entities";
-import { lendEntry } from "@/db/schema/finance";
+import { lendEntry, loanEntry } from "@/db/schema/finance";
 import { cashLedger } from "@/db/schema/ledger";
-import { itemSale, itemSaleBill, itemSaleDetails, itemSaleMisc, itemStock, itemType } from "@/db/schema/sales";
+import { itemRepairingPayment, itemSale, itemSaleBill, itemSaleDetails, itemSaleMisc, itemStock, itemType, saleReturn } from "@/db/schema/sales";
 import { addSalePayment, cancelSale, discountSaleDue } from "@/app/actions/sales";
 import { ActionForm } from "@/components/ActionForm";
 import { RowLink } from "@/components/controls";
@@ -65,6 +65,35 @@ export default async function SaleBillPage({ params }: { params: Promise<{ id: s
   const [heldOn] = payments.some((payment) => payment.mode === "lend")
     ? await db.select({ lend: lendEntry.lend }).from(lendEntry).where(and(eq(lendEntry.sale, id), eq(lendEntry.mode, "sale")))
     : [];
+
+  // Lines of this bill brought back later, and pieces this bill took back from earlier bills.
+  const returnedFrom = await db.select().from(saleReturn).where(eq(saleReturn.fromBill, id));
+  const tookBack = await db
+    .select({
+      ret: saleReturn,
+      fromDate: itemSaleBill.date,
+      label: itemStock.label,
+      stockId: itemStock.id,
+      typeName: itemType.name,
+      pieces: itemSale.pieces,
+      netWeight: sql<number | null>`coalesce(${itemStock.netWeight}, ${itemSale.weight})`.mapWith(Number),
+    })
+    .from(saleReturn)
+    .innerJoin(itemSale, eq(saleReturn.line, itemSale.id))
+    .innerJoin(itemSaleBill, eq(saleReturn.fromBill, itemSaleBill.id))
+    .leftJoin(itemStock, eq(itemSale.item, itemStock.id))
+    .leftJoin(itemType, sql`${itemType.id} = coalesce(${itemStock.itemType}, ${itemSale.itemType})`)
+    .where(eq(saleReturn.againstBill, id))
+    .orderBy(asc(saleReturn.createdAt));
+  // Where the credit for them went, besides this bill.
+  const [creditBills, creditLoans, creditRepairs, creditKept, creditRefund] = tookBack.length === 0 ? [[], [], [], [], []] : await Promise.all([
+    db.select({ sale: itemSaleDetails.sale, amt: itemSaleDetails.amtPaid }).from(itemSaleDetails).where(and(eq(itemSaleDetails.returnBill, id), ne(itemSaleDetails.sale, id))),
+    db.select({ amt: loanEntry.amt }).from(loanEntry).where(eq(loanEntry.returnBill, id)),
+    db.select({ amt: itemRepairingPayment.amt }).from(itemRepairingPayment).where(eq(itemRepairingPayment.returnBill, id)),
+    db.select({ amt: lendEntry.amt, lend: lendEntry.lend }).from(lendEntry).where(and(eq(lendEntry.sale, id), eq(lendEntry.mode, "sale_return"))),
+    db.select({ amt: cashLedger.amt, location: cashLedger.location }).from(cashLedger).where(and(eq(cashLedger.sourceTable, "sale_return_refund"), eq(cashLedger.sourceId, id))),
+  ]);
+  const total = (rows: { amt: number | null }[]) => round2(rows.reduce((sum, row) => sum + (row.amt ?? 0), 0));
 
   const b = sale.bill;
   const cancelled = !!b.cancelledAt;
@@ -143,6 +172,12 @@ export default async function SaleBillPage({ params }: { params: Promise<{ id: s
                       {line.stockId ? `${line.typeName ?? "Piece"} #${line.label ?? "-"}` : `${line.typeName ?? "Loose metal"} · ${line.pieces ? `${line.pieces} pcs` : "loose"}`}
                     </Link>
                     <span className="ml-2 text-fg-3">{line.melting ?? 0}%</span>
+                    {(() => {
+                      const ret = returnedFrom.find((row) => row.line === line.id);
+                      return ret ? (
+                        <Link href={`/sales/${ret.againstBill}`} className={`ml-2 text-[13px] ${linkClass}`}>Returned on {dateOnly(ret.date)}</Link>
+                      ) : null;
+                    })()}
                   </td>
                   <td className={`${tdClass} text-right tabular-nums`}>{grams(line.netWeight)}</td>
                   <td className={`${tdClass} text-right tabular-nums`}>{inr(line.rate)}</td>
@@ -172,6 +207,60 @@ export default async function SaleBillPage({ params }: { params: Promise<{ id: s
         </div>
       </Card>
 
+      {tookBack.length > 0 && (
+        <Card
+          title="Credit note: pieces returned"
+          hint="Pieces the customer brought back from earlier bills, back in stock under their own labels. The GST on them is reversed."
+          flush
+        >
+          <div className="overflow-x-auto">
+            <table className="w-full text-left text-sm text-fg-2">
+              <thead>
+                <tr>
+                  <th className={`${thClass} border-t`}>Piece</th>
+                  <th className={`${thClass} border-t`}>Bought on</th>
+                  <th className={`${thClass} border-t text-right`}>Weight</th>
+                  <th className={`${thClass} border-t text-right`}>Value</th>
+                  <th className={`${thClass} border-t text-right`}>GST reversed</th>
+                  <th className={`${thClass} border-t text-right`}>Credit</th>
+                </tr>
+              </thead>
+              <tbody>
+                {tookBack.map((row) => (
+                  <tr key={row.ret.id} className={rowClass}>
+                    <td className={tdClass}>
+                      <Link href={row.stockId ? `/inventory/${row.stockId}` : `/sales/${row.ret.fromBill}`} className="font-medium text-fg">
+                        {row.stockId ? `${row.typeName ?? "Piece"} #${row.label ?? "-"}` : `${row.typeName ?? "Loose metal"}${row.pieces ? ` · ${row.pieces} pcs` : ""}`}
+                      </Link>
+                    </td>
+                    <td className={tdClass}><Link href={`/sales/${row.ret.fromBill}`} className={linkClass}>Bill of {dateOnly(row.fromDate)}</Link></td>
+                    <td className={`${tdClass} text-right tabular-nums`}>{grams(row.netWeight)}</td>
+                    <td className={`${tdClass} text-right tabular-nums`}>{inr(round2(row.ret.amt - row.ret.gst))}</td>
+                    <td className={`${tdClass} text-right tabular-nums`}>{inr(row.ret.gst)}</td>
+                    <td className={`${tdClass} text-right text-fg tabular-nums`}>{inr(row.ret.amt)}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+          <dl className="space-y-1 border-t border-line px-5 py-4 text-sm">
+            {[
+              { name: "Set against this bill", amt: total(payments.filter((payment) => payment.mode === "return" && payment.returnBill === id).map((payment) => ({ amt: payment.amtPaid }))) },
+              { name: "Paid off earlier bills", amt: total(creditBills) },
+              { name: "Paid off the loan account", amt: total(creditLoans) },
+              { name: "Paid off repair charges", amt: total(creditRepairs) },
+              { name: "Kept for the customer (सावकारी)", amt: total(creditKept), href: creditKept[0] ? `/loans/taken/${creditKept[0].lend}` : undefined },
+              ...creditRefund.map((row) => ({ name: `Paid back from the ${row.location === "vault" ? "vault" : "bank account"}`, amt: row.amt ?? 0 })),
+            ].filter((row) => row.amt > 0).map((row) => (
+              <div key={row.name} className="flex justify-between gap-4">
+                <dt className="text-fg-2">{row.href ? <Link href={row.href} className={linkClass}>{row.name}</Link> : row.name}</dt>
+                <dd className="text-fg tabular-nums">{inr(row.amt)}</dd>
+              </div>
+            ))}
+          </dl>
+        </Card>
+      )}
+
       <div className="grid grid-cols-1 items-start gap-6 lg:grid-cols-2">
         <Card title="Payments" hint={`${inr(b.paidAmt)} received in all`} flush>
           {payments.length === 0 ? (
@@ -185,7 +274,11 @@ export default async function SaleBillPage({ params }: { params: Promise<{ id: s
                       ? <Link href={`/bc/${payment.bc}`} className={`text-sm ${linkClass}`}>From BC</Link>
                       : payment.mode === "lend" && heldOn
                         ? <Link href={`/loans/taken/${heldOn.lend}`} className={`text-sm ${linkClass}`}>From money held (सावकारी)</Link>
-                        : <p className="text-sm text-fg capitalize">{payment.mode?.replace("_", " ")}</p>}
+                        : payment.mode === "return"
+                          ? payment.returnBill === id
+                            ? <p className="text-sm text-fg">From returned pieces</p>
+                            : <Link href={`/sales/${payment.returnBill}`} className={`text-sm ${linkClass}`}>From a piece returned later</Link>
+                          : <p className="text-sm text-fg capitalize">{payment.mode?.replace("_", " ")}</p>}
                     <p className="text-[13px] text-fg-3">{dateTime(payment.date)}</p>
                   </div>
                   <span className="shrink-0 text-sm text-fg tabular-nums">{inr(payment.amtPaid)}</span>
@@ -221,7 +314,16 @@ export default async function SaleBillPage({ params }: { params: Promise<{ id: s
           </Card>
         )}
 
-        {!cancelled && user.role === "owner" && (
+        {!cancelled && user.role === "owner" && (returnedFrom.length > 0 || tookBack.length > 0 || payments.some((payment) => payment.mode === "return")) && (
+          <Card title="Cancel this bill">
+            <p className="text-sm text-fg-2">
+              This bill is tied to a returned piece, so it cannot be cancelled.
+              {tookBack.length > 0 ? " Use Edit bill to take the return off." : " Edit the bill that took the piece back first."}
+            </p>
+          </Card>
+        )}
+
+        {!cancelled && user.role === "owner" && returnedFrom.length === 0 && tookBack.length === 0 && !payments.some((payment) => payment.mode === "return") && (
           <Card
             title="Cancel this bill"
             hint={`For a sale that was undone (to fix a mistake on the bill, use Edit bill). The bill is kept and marked cancelled, its pieces return to stock${cashReceived > 0 ? `, and the ${inr(cashReceived)} received is reversed in the cash ledger on the cancellation date` : ""}. Earlier days are not changed. Owner only; this cannot be undone.`}

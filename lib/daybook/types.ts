@@ -5,7 +5,7 @@ export type Digits = "deva" | "latn";
 export type PayMode = "cash" | "upi" | "cheque" | "bank" | "online";
 
 // A word the book adds to an entry made elsewhere in the app, written in the reader's language.
-export type Tag = "interest" | "principal" | "refund" | "deposit" | "withdrawal" | "adjustment" | "discount" | "advance" | "bc" | "fromLend" | "cancelled" | "topup" | "penalty" | "fromDeposit" | "toBc" | "forOldMetal" | "pledgeTaken";
+export type Tag = "interest" | "principal" | "refund" | "deposit" | "withdrawal" | "adjustment" | "discount" | "advance" | "bc" | "fromLend" | "cancelled" | "topup" | "penalty" | "fromDeposit" | "toBc" | "forOldMetal" | "pledgeTaken" | "returned" | "fromReturn";
 
 // Old metal as the shop takes it in. Phuli is low-purity gold, written apart from gold.
 export type OldMetal = "gold" | "silver" | "phuli";

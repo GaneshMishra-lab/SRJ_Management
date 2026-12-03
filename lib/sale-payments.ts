@@ -123,3 +123,32 @@ export async function heldFor(tx: Tx, entityId: string) {
   const [{ held }] = await tx.select({ held: balanceOf(lendEntry.amt, lendEntry.type) }).from(lendEntry).where(eq(lendEntry.lend, account.id));
   return { lendId: account.id, held: round2(held) };
 }
+
+// Pays what the customer owes, oldest first, out of the credit for pieces they returned on sale
+// bill `returnBill`. No cash moves: each payment is written with mode return and the bill that
+// took the pieces back, which undoes them if that bill is corrected. Returns what is left over.
+export async function payDuesFromReturn(tx: Tx, userId: number, customerId: string, amt: number, date: string, returnBill: string) {
+  let left = round2(amt);
+  for (const owed of await oldDues(tx, customerId, returnBill)) {
+    if (left <= 0) break;
+    const part = Math.min(left, owed.due);
+    if (owed.kind === "sale") {
+      await tx.update(itemSaleBill)
+        .set({ paidAmt: sql`coalesce(${itemSaleBill.paidAmt}, 0) + ${part}`, updatedAt: new Date() })
+        .where(eq(itemSaleBill.id, owed.id));
+      const [row] = await tx.insert(itemSaleDetails).values({ sale: owed.id, date, amtPaid: part, mode: "return", returnBill }).returning();
+      await logAudit(tx, userId, { tableName: "item_sale_details", recordId: row.id, action: "insert", newValues: row });
+    } else if (owed.kind === "loan") {
+      const [row] = await tx.insert(loanEntry).values({ loan: owed.id, date, type: "repayment", amt: part, mode: "return", returnBill }).returning();
+      await logAudit(tx, userId, { tableName: "loan_entry", recordId: row.id, action: "insert", newValues: row });
+    } else {
+      await tx.update(itemRepairing)
+        .set({ paidAmt: sql`coalesce(${itemRepairing.paidAmt}, 0) + ${part}`, updatedAt: new Date() })
+        .where(eq(itemRepairing.id, owed.id));
+      const [row] = await tx.insert(itemRepairingPayment).values({ repair: owed.id, date, amt: part, mode: "return", returnBill }).returning();
+      await logAudit(tx, userId, { tableName: "item_repairing_payment", recordId: row.id, action: "insert", newValues: row });
+    }
+    left = round2(left - part);
+  }
+  return { paid: round2(amt - left), left };
+}

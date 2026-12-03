@@ -1,4 +1,6 @@
+import Link from "next/link";
 import { notFound } from "next/navigation";
+import { linkClass } from "@/lib/styles";
 import { Notice, PageHeader } from "@/components/ui";
 import { SaleForm } from "@/components/SaleForm";
 import { saleEditData } from "@/lib/bill-forms";
@@ -13,7 +15,7 @@ export default async function EditSalePage({ params }: { params: Promise<{ id: s
   if (!isUuid(id)) notFound();
   const data = await saleEditData(id);
   if (!data) notFound();
-  const { bill, customers, pieces, loose, misc, orders, bcs, held, rates, initial } = data;
+  const { bill, customers, pieces, loose, misc, orders, bcs, held, returnable, returnDays, returnedFrom, rates, initial } = data;
   const back = { href: `/sales/${id}`, label: "Bill" };
 
   if (bill.cancelledAt) {
@@ -21,6 +23,18 @@ export default async function EditSalePage({ params }: { params: Promise<{ id: s
       <div className="space-y-6">
         <PageHeader title="Edit bill" back={back} />
         <Notice tone="bad">This bill was cancelled on {dateOnly(bill.cancelledAt)}, so it cannot be edited.</Notice>
+      </div>
+    );
+  }
+
+  if (returnedFrom) {
+    return (
+      <div className="space-y-6">
+        <PageHeader title="Edit bill" back={back} />
+        <Notice tone="bad">
+          A piece on this bill was returned on {dateOnly(returnedFrom.date)} against a later bill, so this bill cannot be edited.
+          {" "}Edit <Link href={`/sales/${returnedFrom.againstBill}`} className={linkClass}>that bill</Link> to take the return off first.
+        </Notice>
       </div>
     );
   }
@@ -38,6 +52,8 @@ export default async function EditSalePage({ params }: { params: Promise<{ id: s
         orders={orders}
         bcs={bcs}
         held={held}
+        returnable={returnable}
+        returnDays={returnDays}
       />
     </div>
   );

@@ -68,6 +68,8 @@ export type SaleEdit = {
     time: string;
     paymentDate: string;
     laterPaid: number; // received on the bill afterwards; it stays as it is
+    returns: { lineId: string; amt: number }[];
+    returnExcess: ExcessTo;
   };
 };
 type ReadyOrder = {
@@ -91,6 +93,23 @@ type Bc = {
 };
 // An amount per customer: money the shop holds for them, or what they already owe.
 type PerCustomer = { customerId: string; amt: number };
+// A line of the customer's earlier bill that can be brought back: what was paid for it is the most
+// that can be given back, and what is still owed on its bill is cleared by the credit first.
+type ReturnLine = {
+  lineId: string;
+  billId: string;
+  billDay: string;
+  customerId: string;
+  name: string;
+  metal: string | null;
+  weight: number;
+  melting: number;
+  paid: number;
+  gst: number;
+  amt: number;
+  billDue: number;
+};
+type ExcessTo = "lend" | "cash" | "online";
 
 // The line's price with GST. It shows what the rate and making % come to; typing a price instead
 // works the making % out from it, so a price agreed with the customer can be entered as it is.
@@ -141,6 +160,8 @@ export function SaleForm({
   bcs = [],
   held = [],
   udhari = [],
+  returnable = [],
+  returnDays = 90,
   date,
   edit,
   onSaved,
@@ -155,6 +176,8 @@ export function SaleForm({
   bcs?: Bc[];
   held?: PerCustomer[]; // on the customer's सावकारी account, which the bill can be paid out of
   udhari?: PerCustomer[]; // earlier bills, loan and repairs, which a payment beyond this bill goes to
+  returnable?: ReturnLine[]; // lines of earlier bills that can be brought back against this one
+  returnDays?: number; // how many days after a bill its pieces can be brought back
   // The bill's own day (YYYY-MM-DD) when the sale is entered later; today if left out.
   date?: string;
   // Given when an existing bill is being corrected (owner only).
@@ -182,6 +205,11 @@ export function SaleForm({
   const [bcUse, setBcUse] = useState<Record<string, number>>(start?.bcUse ?? {});
   // Money held for the customer spent on the bill; null means as much as the bill can take.
   const [lendUse, setLendUse] = useState<number | null>(start ? start.fromLend : null);
+  // Lines brought back and the credit given for each, by line.
+  const [returnUse, setReturnUse] = useState<Record<string, number>>(
+    Object.fromEntries((start?.returns ?? []).map((row) => [row.lineId, row.amt])),
+  );
+  const [returnExcess, setReturnExcess] = useState<ExcessTo>(start?.returnExcess ?? "lend");
   const [discount, setDiscount] = useState(start?.discount ?? 0);
   const [paidAmt, setPaidAmt] = useState(start?.paidAmt ?? 0);
   const [mode, setMode] = useState(start?.mode ?? "cash");
@@ -199,7 +227,7 @@ export function SaleForm({
     !edit &&
       Boolean(
         customerId || newCustomerName.trim() || orderId || lines.length || looseLines.length || oldGold.length ||
-          miscLines.length || Object.keys(bcUse).length || discount || paidAmt,
+          miscLines.length || Object.keys(bcUse).length || Object.keys(returnUse).length || discount || paidAmt,
       ),
   );
 
@@ -208,6 +236,7 @@ export function SaleForm({
 
   // Another customer's money held is not theirs to spend: start again from as much as the bill takes.
   const chooseCustomer = (id: string) => {
+    if (id !== customerId) setReturnUse({});
     setCustomerId(id);
     setLendUse(null);
   };
@@ -293,11 +322,25 @@ export function SaleForm({
   const bcUsed = readyBcs.map((row) => ({ bcId: row.id, amt: bcUse[row.id] ?? 0 })).filter((use) => use.amt > 0);
   const bcAmt = round2(bcUsed.reduce((sum, use) => sum + use.amt, 0));
   const heldAmt = held.find((row) => row.customerId === customerId)?.amt ?? 0;
-  // Payments received on a corrected bill later stay on it, so they come off first.
-  const forLend = Math.max(0, round2(totalAmt - advance - oldGoldAmt - bcAmt - laterPaid));
-  const fromLend = heldAmt > 0 ? lendUse ?? Math.min(heldAmt, forLend) : 0;
   const owedBefore = udhari.find((row) => row.customerId === customerId)?.amt ?? 0;
-  const balanceDue = round2(totalAmt - advance - oldGoldAmt - bcAmt - laterPaid - fromLend - paidAmt);
+  // Pieces brought back: the credit clears what is still owed on their own bills, then this bill;
+  // what is over pays what else the customer owes, and the rest is kept for them or paid back.
+  const customerReturnable = isNewCustomer ? [] : returnable.filter((row) => row.customerId === customerId);
+  const returnsChosen = customerReturnable.filter((row) => returnUse[row.lineId] !== undefined).map((row) => ({ ...row, credit: returnUse[row.lineId] }));
+  const returnCredit = round2(returnsChosen.reduce((sum, row) => sum + row.credit, 0));
+  const toOwnBills = round2([...new Set(returnsChosen.map((row) => row.billId))].reduce((sum, billId) => {
+    const ofBill = returnsChosen.filter((row) => row.billId === billId);
+    return sum + Math.min(round2(ofBill.reduce((total, row) => total + row.credit, 0)), ofBill[0].billDue);
+  }, 0));
+  // Payments received on a corrected bill later stay on it, so they come off first.
+  const billNeeds = Math.max(0, round2(totalAmt - advance - oldGoldAmt - bcAmt - laterPaid));
+  const returnOnBill = Math.min(round2(returnCredit - toOwnBills), billNeeds);
+  const returnExcessAmt = round2(returnCredit - toOwnBills - returnOnBill);
+  const excessToDues = Math.min(returnExcessAmt, Math.max(0, round2(owedBefore - toOwnBills)));
+  const excessLeft = round2(returnExcessAmt - excessToDues);
+  const forLend = Math.max(0, round2(billNeeds - returnOnBill));
+  const fromLend = heldAmt > 0 ? lendUse ?? Math.min(heldAmt, forLend) : 0;
+  const balanceDue = round2(forLend - fromLend - paidAmt);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -319,6 +362,8 @@ export function SaleForm({
       oldGold,
       bcs: bcUsed,
       fromLend,
+      returns: returnsChosen.map((row) => ({ lineId: row.lineId, amt: row.credit })),
+      returnExcess,
       discount,
       paidAmt,
       mode,
@@ -340,7 +385,7 @@ export function SaleForm({
 
   // What is left for a BC to cover, before what this BC itself covers; then what is left for money.
   // A payment beyond this bill goes to what the customer already owes, as far as it goes.
-  const forBc = (id: string) => Math.max(0, round2(totalAmt - advance - oldGoldAmt - bcAmt + (bcUse[id] ?? 0)));
+  const forBc = (id: string) => Math.max(0, round2(totalAmt - advance - oldGoldAmt - bcAmt - laterPaid + (bcUse[id] ?? 0)));
   const toPay = Math.max(0, round2(forLend - fromLend));
   const towardsOld = Math.max(0, round2(paidAmt - toPay));
 
@@ -673,6 +718,61 @@ export function SaleForm({
           </Card>
         )}
 
+        {customerReturnable.length > 0 && (
+          <Card
+            title="Returned from an earlier bill"
+            hint={`What this customer bought in the last ${returnDays} days. A piece taken back goes into stock under its own label, and the credit is set against this bill. The earlier bill stays as it is.`}
+            flush
+          >
+            <ul>
+              {customerReturnable.map((row) => {
+                const chosen = returnUse[row.lineId] !== undefined;
+                const credit = returnUse[row.lineId] ?? 0;
+                const gst = row.amt > 0 ? round2((row.gst * credit) / row.amt) : 0;
+                return (
+                  <li key={row.lineId} className="space-y-3 border-t border-line px-5 py-4">
+                    <div className="flex items-start justify-between gap-3">
+                      <div className="min-w-0">
+                        <p className="text-sm font-medium text-fg">{row.name}</p>
+                        <p className="text-[13px] text-fg-3">
+                          Bill of {dateOnly(row.billDay)} · {row.metal ?? "-"} · {grams(row.weight)} · {row.melting}% · paid {inr(row.paid)}
+                          {row.billDue > 0 && <> · <span className="text-warn">{inr(row.billDue)} still owed on that bill</span></>}
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const next = { ...returnUse };
+                          if (chosen) delete next[row.lineId];
+                          else next[row.lineId] = row.paid;
+                          setReturnUse(next);
+                          setLendUse(null);
+                        }}
+                        className={btn(chosen ? "ghost" : "secondary", "sm")}
+                      >
+                        {chosen ? "Remove" : "Take back"}
+                      </button>
+                    </div>
+                    {chosen && (
+                      <NumField
+                        label="Credit given (₹)"
+                        type="number"
+                        step="0.01"
+                        min="0.01"
+                        max={row.paid}
+                        value={credit || ""}
+                        onChange={(e) => setReturnUse({ ...returnUse, [row.lineId]: Number(e.target.value) })}
+                        hint={`At most ${inr(row.paid)}, what was paid for it. GST reversed on the credit note: ${inr(gst)}.`}
+                        required
+                      />
+                    )}
+                  </li>
+                );
+              })}
+            </ul>
+          </Card>
+        )}
+
         <Card
           title="Old metal in exchange"
           hint={oldGold.length === 0 ? "Add old metal the customer is giving against this bill." : undefined}
@@ -766,6 +866,22 @@ export function SaleForm({
                 hint={`${inr(heldAmt)} held for this customer (सावकारी). Set 0 to keep it held.`}
               />
             )}
+            {returnExcessAmt > 0 && (
+              <>
+                <Notice tone="info">
+                  The returned pieces come to {inr(returnExcessAmt)} more than this bill.
+                  {excessToDues > 0 && <> {inr(excessToDues)} of it pays what the customer already owes, oldest first.</>}
+                  {excessLeft > 0 && <> {inr(excessLeft)} is left for the customer.</>}
+                </Notice>
+                {excessLeft > 0 && (
+                  <SelectField label={`The ${inr(excessLeft)} left over`} value={returnExcess} onChange={(e) => setReturnExcess(e.target.value as ExcessTo)}>
+                    <option value="lend">Keep for the customer (सावकारी)</option>
+                    <option value="cash">Pay back in cash (Vault)</option>
+                    <option value="online">Pay back online (Bank)</option>
+                  </SelectField>
+                )}
+              </>
+            )}
             <NumField
               label={edit ? "Amount paid with the bill (₹)" : "Amount paid now (₹)"}
               type="number"
@@ -829,11 +945,15 @@ export function SaleForm({
               {advance > 0 && <SummaryRow label="Order advance" value={inr(advance)} tone="ok" />}
               {oldGoldAmt > 0 && <SummaryRow label="Old metal" value={inr(oldGoldAmt)} tone="ok" />}
               {bcAmt > 0 && <SummaryRow label="From BC" value={inr(bcAmt)} tone="ok" />}
+              {toOwnBills > 0 && <SummaryRow label="Returned: to its own bill's balance" value={inr(toOwnBills)} />}
+              {returnOnBill > 0 && <SummaryRow label="Returned pieces" value={inr(returnOnBill)} tone="ok" />}
               {fromLend > 0 && <SummaryRow label="From money held" value={inr(fromLend)} tone="ok" />}
               {laterPaid > 0 && <SummaryRow label="Paid later (stays)" value={inr(laterPaid)} tone="ok" />}
               <SummaryRow label={edit ? "Paid with the bill" : "Paid now"} value={inr(paidAmt)} tone="ok" />
               {towardsOld > 0 && <SummaryRow label="Of it, towards what is owed" value={inr(towardsOld)} />}
               <SummaryRow label="Balance due" value={inr(Math.max(0, balanceDue))} tone={balanceDue > 0 ? "accent" : undefined} />
+              {excessToDues > 0 && <SummaryRow label="Returned: to what is owed" value={inr(excessToDues)} />}
+              {excessLeft > 0 && <SummaryRow label={returnExcess === "lend" ? "Returned: kept as सावकारी" : "Returned: paid back"} value={inr(excessLeft)} />}
             </dl>
 
             {edit && (
