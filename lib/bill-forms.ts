@@ -331,6 +331,7 @@ export async function saleEditData(id: string) {
     bcUse: Object.fromEntries(spentHere.map((use) => [use.bc!, use.amtPaid ?? 0])),
     fromLend,
     discount: bill.discount ?? 0,
+    gst: Boolean(bill.gstPct),
     paidAmt: round2(money.reduce((sum, row) => sum + (row.amtPaid ?? 0), 0)),
     mode: money[0]?.mode ?? "cash",
     day,

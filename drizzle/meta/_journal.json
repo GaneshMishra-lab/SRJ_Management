@@ -162,6 +162,13 @@
       "when": 1796315152052,
       "tag": "0022_purchase_gst",
       "breakpoints": true
+    },
+    {
+      "idx": 23,
+      "version": "7",
+      "when": 1797088108497,
+      "tag": "0023_sale_gst",
+      "breakpoints": true
     }
   ]
 }

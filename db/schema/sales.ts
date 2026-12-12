@@ -332,6 +332,9 @@ export const itemSaleBill = pgTable("item_sale_bill", {
   discount: rupees("discount"),
   totalAmt: rupees("total_amt"),
   paidAmt: rupees("paid_amt"),
+  // GST charged on the bill's metal lines, in percent (GST_PCT); empty for a bill without GST,
+  // whose lines carry gst 0. Misc items never carry GST.
+  gstPct: pct("gst_pct"),
   // Set when the bill is cancelled. The bill and its payments are kept; the money is reversed
   // by new cash ledger entries on the day of cancellation.
   cancelledAt: timestamp("cancelled_at", { mode: "string" }),

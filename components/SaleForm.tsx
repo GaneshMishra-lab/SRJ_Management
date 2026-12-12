@@ -12,7 +12,7 @@ import { PieceSearch } from "@/components/PieceSearch";
 import { SearchPicker } from "@/components/SearchPicker";
 import { useReportBillFilled } from "@/components/BillDateForm";
 import { DraftBanner, useBillDraft } from "@/components/BillDraft";
-import { btn, iconButtonClass, linkClass } from "@/lib/styles";
+import { btn, iconButtonClass, labelClass, linkClass } from "@/lib/styles";
 
 type Customer = { id: string; name: string | null; type: string | null };
 type Piece = {
@@ -63,6 +63,7 @@ export type SaleEdit = {
     bcUse: Record<string, number>;
     fromLend: number;
     discount: number;
+    gst: boolean; // the bill carries GST
     paidAmt: number; // paid along with the bill
     mode: string;
     day: string;
@@ -112,22 +113,23 @@ type ReturnLine = {
 };
 type ExcessTo = "lend" | "cash" | "online";
 
-// The line's price with GST. It shows what the rate and making % come to; typing a price instead
-// works the making % out from it, so a price agreed with the customer can be entered as it is.
-function FinalPriceField({ netWeight, rate, amt, onMakingPct }: {
+// The line's final price (with GST on a GST bill). It shows what the rate and making % come to;
+// typing a price instead works the making % out from it, so an agreed price can be entered as it is.
+function FinalPriceField({ netWeight, rate, amt, gstPct, onMakingPct }: {
   netWeight: number;
   rate: number;
   amt: number;
+  gstPct: number | null;
   onMakingPct: (pct: number) => void;
 }) {
   // What is being typed; null when not typing, and the field shows the line's own amount.
   const [draft, setDraft] = useState<string | null>(null);
   const typed = draft === null ? null : Number(draft);
-  const floor = priceSaleLine({ netWeight, rate, makingPct: 0 }).amt;
-  const tooLow = typed !== null && typed > 0 && netWeight > 0 && makingPctFor({ netWeight, rate }, typed) === null;
+  const floor = priceSaleLine({ netWeight, rate, makingPct: 0 }, gstPct).amt;
+  const tooLow = typed !== null && typed > 0 && netWeight > 0 && makingPctFor({ netWeight, rate }, typed, gstPct) === null;
   return (
     <Field
-      label="Final price with GST (₹)"
+      label={gstPct ? "Final price with GST (₹)" : "Final price (₹)"}
       type="number"
       step="0.01"
       min="0"
@@ -136,12 +138,12 @@ function FinalPriceField({ netWeight, rate, amt, onMakingPct }: {
       onBlur={() => setDraft(null)}
       onChange={(e) => {
         setDraft(e.target.value);
-        const pct = makingPctFor({ netWeight, rate }, Number(e.target.value));
+        const pct = makingPctFor({ netWeight, rate }, Number(e.target.value), gstPct);
         if (pct !== null) onMakingPct(pct);
       }}
       placeholder="Works out making %"
       hint={
-        tooLow ? <span className="text-bad">Below metal + GST ({inr(floor)}), so making cannot be worked out.</span>
+        tooLow ? <span className="text-bad">Below {gstPct ? "metal + GST" : "the metal value"} ({inr(floor)}), so making cannot be worked out.</span>
           : !(netWeight > 0) ? "Enter the weight first."
           // Making % is kept to 3 decimals, so a large piece can land a few paise away.
           : typed !== null && typed > 0 && Math.abs(typed - amt) >= 0.005 ? `Comes to ${inr(amt)}; take the paise off as discount.`
@@ -212,6 +214,9 @@ export function SaleForm({
   );
   const [returnExcess, setReturnExcess] = useState<ExcessTo>(start?.returnExcess ?? "lend");
   const [discount, setDiscount] = useState(start?.discount ?? 0);
+  // Whether the bill carries GST: off unless ticked, like a purchase bill.
+  const [gst, setGst] = useState(start?.gst ?? false);
+  const gstPct = gst ? GST_PCT : null;
   const [paidAmt, setPaidAmt] = useState(start?.paidAmt ?? 0);
   const [mode, setMode] = useState(start?.mode ?? "cash");
   // For a bill entered later: the day its money goes into the cash book, if not the bill's own day.
@@ -240,7 +245,7 @@ export function SaleForm({
   const draftDay = date ?? istDate();
   const kept = {
     day: draftDay, customerId, newCustomerName, newCustomerContact, lines, looseLines, orderId, oldGold, miscLines,
-    bcUse, returnUse, returnExcess, discount, paidAmt, mode, paymentDate, laterPayment, billTime,
+    bcUse, returnUse, returnExcess, discount, gst, paidAmt, mode, paymentDate, laterPayment, billTime,
   };
   const draft = useBillDraft("sale", kept, {
     enabled: !edit,
@@ -275,6 +280,7 @@ export function SaleForm({
     setReturnExcess(d.returnExcess);
     setLendUse(null);
     setDiscount(d.discount);
+    setGst(d.gst ?? false);
     setPaidAmt(d.paidAmt);
     setMode(d.mode);
     setPaymentDate(d.paymentDate);
@@ -367,13 +373,14 @@ export function SaleForm({
 
   const priced = lines.map((line) => ({
     ...line,
-    ...priceSaleLine({ netWeight: pieceById.get(line.stockId)?.netWeight ?? 0, rate: line.rate, makingPct: line.makingPct }),
+    ...priceSaleLine({ netWeight: pieceById.get(line.stockId)?.netWeight ?? 0, rate: line.rate, makingPct: line.makingPct }, gstPct),
   }));
   const pricedLoose = looseLines.map((line) => ({
     ...line,
-    ...priceSaleLine({ netWeight: line.weight, rate: line.rate, makingPct: line.makingPct }),
+    ...priceSaleLine({ netWeight: line.weight, rate: line.rate, makingPct: line.makingPct }, gstPct),
   }));
   const computedAmt = round2([...priced, ...pricedLoose, ...pricedMisc].reduce((sum, line) => sum + line.amt, 0));
+  const gstAmt = round2([...priced, ...pricedLoose].reduce((sum, line) => sum + line.gst, 0));
   const totalAmt = round2(computedAmt - discount);
   const advance = order?.advance ?? 0;
   const oldGoldAmt = round2(oldGold.reduce((sum, old) => sum + old.amt, 0));
@@ -426,6 +433,7 @@ export function SaleForm({
       returns: returnsChosen.map((row) => ({ lineId: row.lineId, amt: row.credit })),
       returnExcess,
       discount,
+      gst,
       paidAmt,
       mode,
       paymentDate: paymentDate || undefined,
@@ -604,11 +612,12 @@ export function SaleForm({
                         netWeight={piece.netWeight ?? 0}
                         rate={line.rate}
                         amt={line.amt}
+                        gstPct={gstPct}
                         onMakingPct={(pct) => updateLine(index, "makingPct", pct)}
                       />
                     </div>
                     <p className="text-[13px] text-fg-3 tabular-nums">
-                      Metal {inr(line.metalValue)} · Making {inr(line.makingAmt)} · GST {GST_PCT}% {inr(line.gst)}
+                      Metal {inr(line.metalValue)} · Making {inr(line.makingAmt)}{gst && <> · GST {GST_PCT}% {inr(line.gst)}</>}
                     </p>
                   </div>
                 );
@@ -710,11 +719,12 @@ export function SaleForm({
                           netWeight={line.weight}
                           rate={line.rate}
                           amt={line.amt}
+                          gstPct={gstPct}
                           onMakingPct={(pct) => updateLoose(index, "makingPct", pct)}
                         />
                       </div>
                       <p className="text-[13px] text-fg-3 tabular-nums">
-                        Metal {inr(line.metalValue)} · Making {inr(line.makingAmt)} · GST {GST_PCT}% {inr(line.gst)}
+                        Metal {inr(line.metalValue)} · Making {inr(line.makingAmt)}{gst && <> · GST {GST_PCT}% {inr(line.gst)}</>}
                       </p>
                     </div>
                   );
@@ -890,6 +900,16 @@ export function SaleForm({
       <aside className="lg:sticky lg:top-24">
         <Card title="Payment">
           <div className="space-y-4">
+            <div className="space-y-1.5">
+              <span className={labelClass}>GST</span>
+              <label className="flex h-11 items-center gap-2 text-sm text-fg">
+                <input type="checkbox" checked={gst} onChange={(e) => setGst(e.target.checked)} className="h-4 w-4 accent-current" />
+                Charge GST ({GST_PCT}%)
+              </label>
+              <p className="text-[13px] text-fg-3">
+                {gst ? `${inr(gstAmt)} on the metal and making. Misc items carry none.` : "On the metal and making of each piece and loose line."}
+              </p>
+            </div>
             <NumField
               label="Discount (₹)"
               type="number"
@@ -1017,6 +1037,7 @@ export function SaleForm({
 
             <dl className="space-y-2 pt-1">
               <SummaryRow label="Computed amount" value={inr(computedAmt)} />
+              {gst && <SummaryRow label={`Of it, GST ${GST_PCT}%`} value={inr(gstAmt)} />}
               <SummaryRow label="Discount" value={`− ${inr(discount)}`} />
               <SummaryRow label="Bill total" value={inr(totalAmt)} strong />
               {advance > 0 && <SummaryRow label="Order advance" value={inr(advance)} tone="ok" />}

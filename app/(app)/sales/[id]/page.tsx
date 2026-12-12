@@ -97,6 +97,7 @@ export default async function SaleBillPage({ params }: { params: Promise<{ id: s
 
   const b = sale.bill;
   const cancelled = !!b.cancelledAt;
+  const withGst = Boolean(b.gstPct);
   // Nothing is owed on a cancelled bill.
   const due = cancelled ? 0 : round2((b.totalAmt ?? 0) - (b.paidAmt ?? 0));
   const reversals = cancelled
@@ -116,7 +117,7 @@ export default async function SaleBillPage({ params }: { params: Promise<{ id: s
             <StatusBadge tone={cancelled ? "bad" : due > 0 ? "warn" : "ok"}>{cancelled ? "Cancelled" : due > 0 ? "Pending" : "Paid"}</StatusBadge>
           </>
         }
-        subtitle={`Sale bill of ${dateOnly(b.date)}${sale.customerContact ? ` · ${sale.customerContact}` : ""}`}
+        subtitle={`Sale bill of ${dateOnly(b.date)} · ${withGst ? `GST ${b.gstPct}%` : "No GST"}${sale.customerContact ? ` · ${sale.customerContact}` : ""}`}
       >
         {!cancelled && user.role === "owner" && (
           <Link href={`/sales/${id}/edit`} className={btn("secondary")} title="Correct a mistake on this bill: pieces, prices, payment, customer or day">Edit bill</Link>
@@ -158,7 +159,7 @@ export default async function SaleBillPage({ params }: { params: Promise<{ id: s
                 <th className={`${thClass} border-t text-right`}>Rate</th>
                 <th className={`${thClass} border-t text-right`}>Metal</th>
                 <th className={`${thClass} border-t text-right`}>Making</th>
-                <th className={`${thClass} border-t text-right`}>GST</th>
+                {withGst && <th className={`${thClass} border-t text-right`}>GST</th>}
                 <th className={`${thClass} border-t text-right`}>Amount</th>
               </tr>
             </thead>
@@ -183,7 +184,7 @@ export default async function SaleBillPage({ params }: { params: Promise<{ id: s
                   <td className={`${tdClass} text-right tabular-nums`}>{inr(line.rate)}</td>
                   <td className={`${tdClass} text-right tabular-nums`}>{inr(line.metalValue)}</td>
                   <td className={`${tdClass} text-right tabular-nums`}>{inr(line.makingAmt)} <span className="text-fg-3">({line.makingPct ?? 0}%)</span></td>
-                  <td className={`${tdClass} text-right tabular-nums`}>{inr(line.gst)}</td>
+                  {withGst && <td className={`${tdClass} text-right tabular-nums`}>{inr(line.gst)}</td>}
                   <td className={`${tdClass} text-right text-fg tabular-nums`}>{inr(line.amt)}</td>
                 </RowLink>
                 );
@@ -198,7 +199,7 @@ export default async function SaleBillPage({ params }: { params: Promise<{ id: s
                   <td className={`${tdClass} text-right tabular-nums`}>{inr(line.unitPrice)}{line.unit ? <span className="text-fg-3"> /{line.unit}</span> : null}</td>
                   <td className={`${tdClass} text-right text-fg-3`}>-</td>
                   <td className={`${tdClass} text-right text-fg-3`}>-</td>
-                  <td className={`${tdClass} text-right text-fg-3`}>-</td>
+                  {withGst && <td className={`${tdClass} text-right text-fg-3`}>-</td>}
                   <td className={`${tdClass} text-right text-fg tabular-nums`}>{inr(line.amt)}</td>
                 </RowLink>
               ))}

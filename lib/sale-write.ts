@@ -27,7 +27,7 @@ import { inr, parseDbDate } from "@/lib/format";
 import { isCashMode, locationFor, recordCash } from "@/lib/ledger";
 import { closeEmptyLot, looseBalances, lotKey, lotTerms, recordLoose, WRITE_OFF_LIMIT } from "@/lib/loose";
 import { checkPiecesInStockOn, lesserLot, shopDay } from "@/lib/stock-dates";
-import { priceSaleLine, purityRate, round2, round3 } from "@/lib/pricing";
+import { GST_PCT, priceSaleLine, purityRate, round2, round3 } from "@/lib/pricing";
 import { miscBalances } from "@/lib/misc-stock";
 import { heldFor, payOldDues } from "@/lib/sale-payments";
 import { assertNotReturnedFrom, type ExcessTo, isExcessTo, prepareReturns, takeBack, undoReturns } from "@/lib/sale-return";
@@ -59,6 +59,8 @@ export type SalePayload = {
   // Where credit beyond this bill and what the customer owes goes: kept for them, or paid back.
   returnExcess?: ExcessTo;
   discount: number;
+  // The bill carries GST (GST_PCT on each metal line); left out or false, no GST.
+  gst?: boolean;
   // What the customer pays now. Beyond what this bill needs, it pays what they already owe, oldest first.
   paidAmt: number;
   mode: string;
@@ -137,7 +139,8 @@ export function parseSale(payload: SalePayload) {
   const paidOn = payload.paymentDate ? entryDate(payload.paymentDate) : date;
   if (parseDbDate(paidOn) < parseDbDate(date)) throw new UserError("The payment date cannot be before the bill date.");
 
-  return { ...payload, stockIds, loose, misc, discount, paidAmt, fromLend, oldGold, bcs, returns, returnExcess, date, paidOn };
+  const gstPct = payload.gst ? GST_PCT : null;
+  return { ...payload, stockIds, loose, misc, discount, paidAmt, fromLend, oldGold, bcs, returns, returnExcess, date, paidOn, gstPct };
 }
 export type ParsedSale = ReturnType<typeof parseSale>;
 
@@ -147,7 +150,7 @@ export type Rewrite = { id: string; createdAt: Date; laterPaid: number; firstLat
 
 // Writes the bill and everything that goes with it. Returns the bill's id and what it set aside.
 export async function writeSale(tx: Tx, userId: number, sale: ParsedSale, rewrite?: Rewrite) {
-  const { stockIds, loose, misc, discount, paidAmt, fromLend, oldGold, bcs, returns, returnExcess, date, paidOn } = sale;
+  const { stockIds, loose, misc, discount, paidAmt, fromLend, oldGold, bcs, returns, returnExcess, date, paidOn, gstPct } = sale;
   const createdAt = rewrite?.createdAt;
   if (rewrite?.firstLater && parseDbDate(rewrite.firstLater) < parseDbDate(date)) {
     throw new UserError("A later payment on this bill was received before that date. Choose a bill date on or before it.");
@@ -257,7 +260,7 @@ export async function writeSale(tx: Tx, userId: number, sale: ParsedSale, rewrit
       item: item.stockId,
       rate,
       makingPct: item.makingPct,
-      ...priceSaleLine({ netWeight: pieces.get(item.stockId)?.netWeight ?? 0, rate, makingPct: item.makingPct }),
+      ...priceSaleLine({ netWeight: pieces.get(item.stockId)?.netWeight ?? 0, rate, makingPct: item.makingPct }, gstPct),
     };
   });
   // A loose line is priced the same way, on the weight sold.
@@ -270,7 +273,7 @@ export async function writeSale(tx: Tx, userId: number, sale: ParsedSale, rewrit
     pieces: line.pieces,
     rate: line.rate,
     makingPct: line.makingPct,
-    ...priceSaleLine({ netWeight: line.weight, rate: line.rate, makingPct: line.makingPct }),
+    ...priceSaleLine({ netWeight: line.weight, rate: line.rate, makingPct: line.makingPct }, gstPct),
   }));
 
   const computedAmt = round2([...lines, ...looseLines, ...misc].reduce((sum, line) => sum + line.amt, 0));
@@ -318,7 +321,7 @@ export async function writeSale(tx: Tx, userId: number, sale: ParsedSale, rewrit
   }
   const settled = round2(setOff + onBill + paidOnBill);
 
-  const values = { date, customer: customerId, order: sale.orderId ?? null, computedAmt, discount, totalAmt, paidAmt: round2(settled + laterPaid) };
+  const values = { date, customer: customerId, order: sale.orderId ?? null, computedAmt, discount, totalAmt, gstPct, paidAmt: round2(settled + laterPaid) };
   const [saleBill] = rewrite
     ? await tx.update(itemSaleBill).set({ ...values, updatedAt: new Date() }).where(eq(itemSaleBill.id, rewrite.id)).returning()
     : await tx.insert(itemSaleBill).values(values).returning();
