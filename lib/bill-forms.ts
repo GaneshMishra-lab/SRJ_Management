@@ -4,7 +4,8 @@ import { db } from "@/db";
 import { entity } from "@/db/schema/entities";
 import { lend, lendEntry, loan, loanEntry } from "@/db/schema/finance";
 import { bill, billPayment, itemOrder, itemPurchased, itemRepairing, itemSale, itemSaleBill, itemSaleDetails, itemSaleMisc, itemStock, itemType, looseStockLedger, oldItem, saleReturn } from "@/db/schema/sales";
-import { billStandard, tiedToSupplier } from "@/lib/purchase-bill";
+import { billFineStandard, billStandard, tiedToSupplier } from "@/lib/purchase-bill";
+import { convertStandard } from "@/lib/standards";
 import { istDate, istTime, parseDbDate } from "@/lib/format";
 import { listBcs } from "@/lib/bc";
 import { CUSTOMER_TYPES } from "@/lib/entities";
@@ -175,6 +176,9 @@ export async function purchaseEditData(id: string) {
         standard: billStandard(row),
         rate: row.rate && row.rate > 0 ? row.rate : null,
         adjustment: row.adjustment ?? 0,
+        fineAdjustment: row.fineAdjustment ?? 0,
+        billLabour: row.billLabour ?? 0,
+        gst: Boolean(row.gstPct),
         date: istDate(at),
         time: istTime(at).slice(0, 5),
         paidAmt: first?.amt ?? 0,
@@ -196,9 +200,11 @@ export async function purchaseEditData(id: string) {
         ? "Some items are already in stock, so the supplier stays."
         : tied ? "Money or fine on this bill is set against the supplier's own accounts, so the supplier stays." : null,
       metalLocked: inShop.size > 0,
+      oldFormula: !row.finePure,
       paidLater: {
         cash: round2(later.filter((p) => p.fineCredit === null).reduce((sum, p) => sum + (p.amt ?? 0), 0)),
-        fine: round3(later.reduce((sum, p) => sum + (p.fineCredit ?? 0), 0)),
+        // In pure grams, as the form counts fine (an older bill's are in its standard until it is saved again).
+        fine: round3(convertStandard(later.reduce((sum, p) => sum + (p.fineCredit ?? 0), 0), billFineStandard(row), "100")),
       },
     },
   };

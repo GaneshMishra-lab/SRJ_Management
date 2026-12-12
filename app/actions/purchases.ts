@@ -14,9 +14,9 @@ import { parseDue } from "@/lib/due";
 import { dateOnly, grams, inr, istDate, istTime, parseDbDate } from "@/lib/format";
 import { entryDate, fail, FormState, isUuid, num, text, UserError } from "@/lib/form";
 import { eraseCash, isCashMode, locationFor, recordCash, rewriteCash } from "@/lib/ledger";
-import { round2, round3 } from "@/lib/pricing";
-import { billFigures, lineFigures, MILLIGRAM, PAISA, type BillPosition } from "@/lib/purchase-calc";
-import { billStandard, fineHeld, loanAccountFor, loanBalance, lockBill, refreshBill, tiedToSupplier } from "@/lib/purchase-bill";
+import { GST_PCT, round2, round3 } from "@/lib/pricing";
+import { amountLeeway, billFigures, FINE_LEEWAY, lineFigures, MILLIGRAM, PAISA, type BillPosition } from "@/lib/purchase-calc";
+import { billFineStandard, billStandard, fineHeld, loanAccountFor, loanBalance, lockBill, refreshBill, tiedToSupplier } from "@/lib/purchase-bill";
 
 export async function createSupplier(name: string, contact?: string) {
   const user = await getCurrentUser();
@@ -69,6 +69,10 @@ export type PurchasePayload = {
   rate: number | null; // null while the rate is not fixed yet
   // Rupees on the whole bill: minus for a round-off or discount the supplier allows, plus for a charge.
   adjustment?: number;
+  // Grams on the fine worked out from the items, so that the bill matches the supplier's paper bill.
+  fineAdjustment?: number;
+  billLabour?: number; // rupees of labour on the whole bill, after GST
+  gst?: boolean; // the supplier charges GST (GST_PCT)
   paidAmt: number; // paid along with the bill, in rupees
   mode: string;
   // The supplier's credit on what is left unpaid: a number of days from the bill's day, or the
@@ -129,13 +133,22 @@ function parsePurchase(payload: PurchasePayload, editing = false) {
     if (item.wastage < 0 || item.making < 0 || item.extraCharges < 0) throw new UserError("Wastage, making and extra charges cannot be below zero.");
   }
   const adjustment = round2(payload.adjustment || 0);
-  const figures = billFigures(items, payload.standard, rate, adjustment);
+  const fineAdjustment = round3(payload.fineAdjustment || 0);
+  const billLabour = round2(payload.billLabour || 0);
+  if (billLabour < 0) throw new UserError("The bill's labour cannot be below zero.");
+  if (Math.abs(fineAdjustment) > FINE_LEEWAY + MILLIGRAM) throw new UserError(`The fine on the paper bill can differ from the items' fine by at most ${FINE_LEEWAY.toFixed(3)} g.`);
+  const gstPct = payload.gst ? GST_PCT : null;
+  const unadjusted = billFigures(items, { standard: payload.standard, rate, fineAdjustment, billLabour, gstPct });
+  const leeway = amountLeeway(rate ? unadjusted.billAmt : unadjusted.charges);
+  if (Math.abs(adjustment) > leeway + PAISA) throw new UserError(`The amount on the paper bill can differ from the worked-out amount by at most ${inr(leeway)} (10%).`);
+  const figures = billFigures(items, { standard: payload.standard, rate, adjustment, fineAdjustment, billLabour, gstPct });
+  if (figures.fine < -MILLIGRAM) throw new UserError("The fine adjustment takes off more fine than the items come to.");
   // A discount can come off the rupees of the bill, never more. Without a rate those are only the
   // making and extra charges: the fine is owed in grams.
-  if (!rate && figures.charges < -PAISA) throw new UserError(`With no rate fixed, the adjustment can take off at most the making and extra charges (${inr(figures.labour)}).`);
+  if (!rate && figures.charges < -PAISA) throw new UserError(`With no rate fixed, the adjustment can take off at most the rupees of the bill (${inr(figures.charges - adjustment)}).`);
   if (rate && figures.billAmt < -PAISA) throw new UserError("The adjustment takes off more than the bill comes to.");
   if (!editing) checkPaidWithBill(paidAmt, rate, figures);
-  return { ...payload, rate, adjustment, paidAmt, items, figures };
+  return { ...payload, rate, adjustment, fineAdjustment, billLabour, gstPct, paidAmt, items, figures };
 }
 
 // Without a rate, only the charges can be paid in rupees; with one, no more than the bill.
@@ -144,7 +157,7 @@ function checkPaidWithBill(paidAmt: number, rate: number | null, figures: Return
   if (paidAmt > cap + PAISA) {
     throw new UserError(rate
       ? `That is more than the bill comes to (${inr(cap)}).`
-      : `With no rate fixed, only the making and extra charges${figures.charges !== figures.labour ? " with the adjustment" : ""} (${inr(cap)}) can be paid with the bill. Enter the rate to pay for the fine too.`);
+      : `With no rate fixed, only the making, labour and charges (${inr(cap)}) can be paid with the bill. Enter the rate to pay for the fine too.`);
   }
 }
 
@@ -204,6 +217,10 @@ export async function createPurchase(payload: PurchasePayload) {
         fine: p.figures.fine,
         labour: p.figures.labour,
         adjustment: p.adjustment || null,
+        finePure: true,
+        fineAdjustment: p.fineAdjustment || null,
+        billLabour: p.billLabour || null,
+        gstPct: p.gstPct,
         finePaid: 0,
         billAmt: p.figures.billAmt,
         paidAmt: 0,
@@ -263,19 +280,21 @@ async function paymentWithBill(tx: Tx, row: typeof bill.$inferSelect) {
 // supplier for the shop, and rupees beyond it go to the supplier's loan account. Nothing moves in
 // the cash book or the metal stock; the bill shows both as lines of its own.
 async function moveExcess(tx: Tx, userId: number,billId: string, position: BillPosition, row: typeof bill.$inferSelect) {
+  // Held in the bill's own bar standard, as the supplier would hand it back.
   const standard = billStandard(row);
   const date = new Date().toISOString();
   const moved: string[] = [];
   if (position.finePaid - position.fine > MILLIGRAM) {
     const excess = round3(position.finePaid - position.fine);
+    const held = round3(convertStandard(excess, billFineStandard(row), standard));
     const [payment] = await tx.insert(billPayment).values({
-      bill: billId, date, mode: "fine_to_balance", fineWeight: excess, standard, fineCredit: -excess,
+      bill: billId, date, mode: "fine_to_balance", fineWeight: held, standard, fineCredit: -excess,
     }).returning();
     await tx.insert(supplierFineEntry).values({
-      date, supplier: row.supplier!, metal: row.metal ?? "Gold", standard, type: "owed", weight: excess, mode: "edit",
+      date, supplier: row.supplier!, metal: row.metal ?? "Gold", standard, type: "owed", weight: held, mode: "edit",
       billPayment: payment.id, note: `Corrected purchase bill of ${dateOnly(row.date)}`,
     });
-    moved.push(`${grams(excess)} fine is now held by the supplier for the shop`);
+    moved.push(`${grams(held)} of ${standard} fine is now held by the supplier for the shop`);
     ({ position } = await refreshBill(tx, billId));
   }
   if (position.rupeesDue < -PAISA) {
@@ -344,9 +363,19 @@ export async function editPurchase(billId: string, payload: PurchasePayload, rea
         throw new UserError(`Rupees beyond the making and extra charges have been paid at ${inr(wasAt.rate)} a gram, so the bill needs a rate.`);
       }
 
+      // An older bill counted its fine in grams of its standard. Corrected, it is counted in pure
+      // grams like every new bill, and the fine already given on it is counted again the same way.
+      if (!was.finePure) {
+        const factor = convertStandard(1, billStandard(was), "100");
+        await tx.update(billPayment)
+          .set({ fineCredit: sql`round((${billPayment.fineCredit} * ${factor})::numeric, 3)` })
+          .where(and(eq(billPayment.bill, billId), sql`${billPayment.fineCredit} is not null`));
+      }
+
       await tx.update(bill).set({
         supplier: p.supplierId, date, metal: p.metal, standard: p.standard, rate: p.rate,
-        fine: p.figures.fine, labour: p.figures.labour, adjustment: p.adjustment || null, updatedAt: new Date(),
+        fine: p.figures.fine, labour: p.figures.labour, adjustment: p.adjustment || null,
+        finePure: true, fineAdjustment: p.fineAdjustment || null, billLabour: p.billLabour || null, gstPct: p.gstPct, updatedAt: new Date(),
       }).where(eq(bill.id, billId));
 
       for (const item of oldItems) {
@@ -423,7 +452,7 @@ async function readyForRupees(tx: Tx, billId: string, amt: number, formData: For
     const rate = round2(num(formData, "rate"));
     if (rate <= 0) {
       throw new UserError(position.labourLeft > PAISA
-        ? `Only ${inr(position.labourLeft)} of making and extra charges can be paid before the rate is fixed. Enter the rate to pay for the fine.`
+        ? `Only ${inr(position.labourLeft)} of making, labour and GST can be paid before the rate is fixed. Enter the rate to pay for the fine.`
         : "Only the fine is left to pay. Enter the rate to pay for it in rupees, or pay it in fine.");
     }
     await tx.update(bill).set({ rate, updatedAt: new Date() }).where(eq(bill.id, billId));
@@ -442,7 +471,7 @@ async function repriceItems(tx: Tx, row: typeof bill.$inferSelect) {
     const amt = lineFigures({
       grossWeight: item.grossWeight ?? 0, netWeight: item.netWeight ?? 0, melting: item.melting ?? 0,
       wastage: item.wastage ?? 0, making: item.making ?? 0, extraCharges: item.extraCharges ?? 0,
-    }, standard, row.rate).amt;
+    }, standard, row.rate, row.finePure).amt;
     await tx.update(itemPurchased).set({ amt }).where(eq(itemPurchased.id, item.id));
   }
 }
@@ -548,13 +577,15 @@ async function creditFine(tx: Tx, billId: string, fine: number, payment: Omit<ty
   const excess = round3(fine - applied);
   const [saved] = await tx.insert(billPayment).values({ ...payment, bill: billId, fineCredit: applied }).returning();
   if (excess > MILLIGRAM) {
+    // Held in the bill's own bar standard.
     await tx.insert(supplierFineEntry).values({
-      date: payment.date, supplier: row.supplier!, metal: row.metal ?? "Gold", standard: billStandard(row), type: "owed", weight: excess,
+      date: payment.date, supplier: row.supplier!, metal: row.metal ?? "Gold", standard: billStandard(row), type: "owed",
+      weight: round3(convertStandard(excess, billFineStandard(row), billStandard(row))),
       mode: "excess", billPayment: saved.id, note: `Given beyond purchase bill of ${dateOnly(row.date)}`,
     });
   }
   await refreshBill(tx, billId);
-  return { row, payment: saved, applied, excess };
+  return { row, payment: saved, applied, excess: round3(convertStandard(excess, billFineStandard(row), billStandard(row))) };
 }
 
 const fineDone = (excess: number, what: string) => excess > MILLIGRAM
@@ -574,9 +605,9 @@ export async function addBillFinePayment(billId: string, _prev: FormState, formD
   try {
     const date = entryDate(formData);
     await db.transaction(async (tx) => {
-      const [current] = await tx.select({ standard: bill.standard }).from(bill).where(eq(bill.id, billId));
+      const [current] = await tx.select({ standard: bill.standard, finePure: bill.finePure }).from(bill).where(eq(bill.id, billId));
       if (!current) throw new UserError("Bill not found.");
-      const fine = round3(convertStandard(weight, given, billStandard(current)));
+      const fine = round3(convertStandard(weight, given, billFineStandard(current)));
       const done = await creditFine(tx, billId, fine, { date, mode: "fine", fineWeight: weight, standard: given });
       excess = done.excess;
       await recordMetal(tx, {
@@ -612,9 +643,9 @@ export async function addBillLangdiPayment(billId: string, _prev: FormState, for
   try {
     const date = entryDate(formData);
     await db.transaction(async (tx) => {
-      const [current] = await tx.select({ standard: bill.standard }).from(bill).where(eq(bill.id, billId));
+      const [current] = await tx.select({ standard: bill.standard, finePure: bill.finePure }).from(bill).where(eq(bill.id, billId));
       if (!current) throw new UserError("Bill not found.");
-      const standard = billStandard(current);
+      const standard = billFineStandard(current);
       const fine = langdiToFine(weight, agreed, deduction, standard);
       const done = await creditFine(tx, billId, fine, { date, mode: "langdi", fineWeight: fine, standard });
       excess = done.excess;
@@ -658,7 +689,7 @@ export async function payBillFromFineHeld(billId: string, _prev: FormState, form
       if (!row.supplier) throw new UserError("This bill has no supplier.");
       const has = await lockFineHeld(tx, row.supplier, row.metal ?? "Gold", held);
       if (weight > has + MILLIGRAM) throw new UserError(`The supplier holds only ${grams(has)} of ${held} fine for the shop.`);
-      const fine = round3(convertStandard(weight, held, billStandard(row)));
+      const fine = round3(convertStandard(weight, held, billFineStandard(row)));
       if (fine > position.gramsLeft + MILLIGRAM) throw new UserError(`The bill owes only ${grams(position.gramsLeft)} fine.`);
       const done = await creditFine(tx, billId, fine, { date, mode: "fine_balance", fineWeight: weight, standard: held });
       await tx.insert(supplierFineEntry).values({

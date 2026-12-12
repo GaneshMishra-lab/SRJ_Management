@@ -78,7 +78,7 @@ export async function getDues() {
     db
       .select({
         id: bill.id, party: entity.name, date: bill.date, metal: bill.metal, dueDate: bill.dueDate, amt: bill.billAmt, paid: bill.paidAmt,
-        billAmt: bill.billAmt, paidAmt: bill.paidAmt, rate: bill.rate, fine: bill.fine, labour: bill.labour, adjustment: bill.adjustment, finePaid: bill.finePaid,
+        billAmt: bill.billAmt, paidAmt: bill.paidAmt, rate: bill.rate, fine: bill.fine, labour: bill.labour, adjustment: bill.adjustment, finePaid: bill.finePaid, standard: bill.standard, finePure: bill.finePure, billLabour: bill.billLabour, gstPct: bill.gstPct,
       })
       .from(bill)
       .leftJoin(entity, eq(bill.supplier, entity.id)),

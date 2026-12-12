@@ -1,4 +1,5 @@
 import { cookies } from "next/headers";
+import { DraftOwner } from "@/components/BillDraft";
 import { Sidebar } from "@/components/Sidebar";
 import { dbTarget } from "@/db";
 import { getCurrentUser } from "@/lib/dal";
@@ -36,7 +37,8 @@ export default async function AppLayout({
         {/* Each page starts with its own toolbar, so there is no padding above it. */}
         <main className="min-w-0 flex-1 overflow-x-hidden overflow-y-auto bg-page print:overflow-visible print:bg-transparent">
           <div className="mx-auto max-w-6xl px-4 pb-16 sm:px-6 lg:px-10 print:max-w-none print:p-0">
-            {children}
+            {/* Bills left half-way are kept in the browser per user and database. */}
+            <DraftOwner owner={`${dbTarget}:${user.id}`}>{children}</DraftOwner>
           </div>
         </main>
       </div>

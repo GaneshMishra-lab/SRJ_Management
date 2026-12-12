@@ -16,6 +16,7 @@ import { creditDaysOf, dueStatus } from "@/lib/due";
 import { dateOnly, dateTime, grams, inr, istDate, parseDbDate } from "@/lib/format";
 import { billPosition, dueText, MILLIGRAM, PAISA } from "@/lib/purchase-calc";
 import { billStandard, fineHeld, loanBalance } from "@/lib/purchase-bill";
+import { round3 } from "@/lib/pricing";
 import { btn, linkClass, rowClass, stockStatus, tdClass, thClass } from "@/lib/styles";
 
 // How each kind of payment line reads. Metal lines are counted in grams, the rest in rupees.
@@ -57,6 +58,7 @@ export default async function PurchaseBillPage({ params }: { params: Promise<{ i
       label: itemStock.label,
       status: itemStock.status,
       stockType: itemStock.itemType,
+      stockNet: itemStock.netWeight,
       // Set for loose metal (mani), which goes into the stock of its type by weight instead of being labelled.
       looseId: looseStockLedger.id,
       looseType: looseStockLedger.itemType,
@@ -91,7 +93,7 @@ export default async function PurchaseBillPage({ params }: { params: Promise<{ i
   // Built afresh for each card that shows it, so that each gets its own field id.
   const rateField = () => at.ratePending && (
     <Field
-      label="Rate to fix (₹ per gram fine)"
+      label={`Rate to fix (₹ per gram of ${standard})`}
       name="rate"
       type="number"
       step="0.01"
@@ -112,7 +114,7 @@ export default async function PurchaseBillPage({ params }: { params: Promise<{ i
           {at.ratePending && at.open && <StatusBadge tone="info">Rate pending</StatusBadge>}
           {credit && credit.tone !== "neutral" && <StatusBadge tone={credit.tone}>{credit.label}</StatusBadge>}
         </>}
-        subtitle={`${b.metal} bill of ${dateOnly(b.date)} · standard ${b.standard ?? "not recorded"} · ${at.rate ? `rate ${inr(at.rate)} per gram fine` : "rate not fixed"}`}
+        subtitle={`${b.metal} bill of ${dateOnly(b.date)} · standard ${b.standard ?? "not recorded"} · ${at.rate ? `rate ${inr(at.rate)} per gram of ${standard}` : "rate not fixed"}`}
       >
         {user.role === "owner" && (
           <Link href={`/purchases/${id}/edit`} className={btn("secondary")} title="Correct a mistake on this bill: items, charges, rate, payment with the bill, supplier or day">Edit bill</Link>
@@ -121,9 +123,15 @@ export default async function PurchaseBillPage({ params }: { params: Promise<{ i
 
       <Stats items={[
         {
-          name: "Fine owed",
+          name: b.finePure ? "Fine owed" : `Fine owed (in ${standard})`,
           value: grams(at.fine),
-          note: `${inr(at.making)} making and extra charges${at.adjustment ? `, ${at.adjustment < 0 ? "less" : "plus"} ${inr(Math.abs(at.adjustment))} adjustment` : ""}`,
+          note: [
+            b.fineAdjustment ? `${b.fineAdjustment < 0 ? "less" : "plus"} ${grams(Math.abs(b.fineAdjustment))} adjustment` : null,
+            `${inr(at.making)} making and extra charges`,
+            at.gstPct ? `${inr(at.gst)} GST ${at.gstPct}%${at.rate ? "" : " on making so far"}` : null,
+            at.billLabour ? `${inr(at.billLabour)} labour on the bill` : null,
+            at.adjustment ? `${at.adjustment < 0 ? "less" : "plus"} ${inr(Math.abs(at.adjustment))} adjustment` : null,
+          ].filter(Boolean).join(" · "),
         },
         { name: "Bill amount", value: at.rate ? inr(b.billAmt) : "Rate not fixed", note: at.rate ? undefined : "The fine is owed in grams" },
         {
@@ -166,7 +174,15 @@ export default async function PurchaseBillPage({ params }: { params: Promise<{ i
                           ? <Link href={`/inventory/loose/${item.looseType}`} className="font-medium text-fg">{typeNames.get(item.looseType ?? "") ?? "Loose metal"} · loose</Link>
                           : <Link href={`/inventory/label/${item.id}`} className="font-medium text-fg">{typeNames.get(item.billedType ?? "") ?? "Item"}</Link>}
                     </td>
-                    <td className={`${tdClass} text-right tabular-nums`}>{grams(item.netWeight)}</td>
+                    <td className={`${tdClass} text-right tabular-nums`}>
+                      {grams(item.netWeight)}
+                      {/* The weight the shop put into stock, from its own scale, when it differs from the bill. */}
+                      {(() => {
+                        const scale = item.stockId ? item.stockNet : item.looseId ? item.looseWeight : null;
+                        const diff = scale == null ? 0 : round3(scale - (item.netWeight ?? 0));
+                        return Math.abs(diff) > MILLIGRAM ? <span className="block text-[12px] text-fg-3" title="Weight in stock, from the shop's scale">scale {diff > 0 ? "+" : "−"}{grams(Math.abs(diff))}</span> : null;
+                      })()}
+                    </td>
                     <td className={`${tdClass} text-right tabular-nums`}>{item.melting ?? 0}%</td>
                     <td className={`${tdClass} text-right tabular-nums`}>{item.wastage ?? 0}%</td>
                     <td className={`${tdClass} text-right tabular-nums`}>{inr(item.making)}</td>
@@ -211,7 +227,7 @@ export default async function PurchaseBillPage({ params }: { params: Promise<{ i
                       </p>
                       <p className="text-[13px] text-fg-3">
                         {dateTime(payment.date)}
-                        {extra ? <> · {grams(extra)} beyond the bill, held by the supplier</> : null}
+                        {extra ? <> · {grams(extra)} of {standard} beyond the bill, held by the supplier</> : null}
                       </p>
                     </div>
                     <span className="shrink-0 text-sm text-fg tabular-nums">{metal ? grams(payment.fineCredit) : inr(payment.amt)}</span>

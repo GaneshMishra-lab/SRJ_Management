@@ -11,6 +11,7 @@ import { NumField } from "@/components/controls";
 import { PieceSearch } from "@/components/PieceSearch";
 import { SearchPicker } from "@/components/SearchPicker";
 import { useReportBillFilled } from "@/components/BillDateForm";
+import { DraftBanner, useBillDraft } from "@/components/BillDraft";
 import { btn, iconButtonClass, linkClass } from "@/lib/styles";
 
 type Customer = { id: string; name: string | null; type: string | null };
@@ -234,6 +235,66 @@ export function SaleForm({
   const dayShown = edit ? billDay : date;
   const laterPaid = start?.laterPaid ?? 0;
 
+  // A new bill left half-way is kept in this browser and offered back next time (not for an edit).
+  // It is priced at its own day's rates, so it is continued only on that day.
+  const draftDay = date ?? istDate();
+  const kept = {
+    day: draftDay, customerId, newCustomerName, newCustomerContact, lines, looseLines, orderId, oldGold, miscLines,
+    bcUse, returnUse, returnExcess, discount, paidAmt, mode, paymentDate, laterPayment, billTime,
+  };
+  const draft = useBillDraft("sale", kept, {
+    enabled: !edit,
+    empty: !(customerId || newCustomerName.trim() || orderId || lines.length || looseLines.length || oldGold.length ||
+      miscLines.length || Object.keys(bcUse).length || Object.keys(returnUse).length || discount || paidAmt),
+  });
+  // Fills the form from the draft. What is gone since (a piece sold, a customer removed) is left out.
+  const [draftDropped, setDraftDropped] = useState<string[]>([]);
+  const continueDraft = () => {
+    if (!draft.offer) return;
+    const d = draft.offer.data;
+    const dropped: string[] = [];
+    const keep = <T,>(rows: T[], ok: (row: T) => boolean, what: string) => {
+      const kept = rows.filter(ok);
+      if (kept.length < rows.length) dropped.push(`${rows.length - kept.length} ${what}`);
+      return kept;
+    };
+    const customerOk = !d.customerId || d.customerId === "new" || customers.some((c) => c.id === d.customerId);
+    if (!customerOk) dropped.push("the customer");
+    const orderOk = !d.orderId || orders.some((o) => o.id === d.orderId);
+    if (!orderOk) dropped.push("the order");
+    setCustomerId(customerOk ? d.customerId : "");
+    setNewCustomerName(d.newCustomerName);
+    setNewCustomerContact(d.newCustomerContact);
+    setOrderId(orderOk ? d.orderId : "");
+    setLines(keep(d.lines, (line) => pieceById.has(line.stockId), "piece(s) no longer in stock"));
+    setLooseLines(keep(d.looseLines, (line) => looseByKey.has(looseKey(line)), "loose lot(s) no longer in stock"));
+    setMiscLines(keep(d.miscLines, (line) => miscById.has(line.itemId), "misc item(s) no longer in hand"));
+    setOldGold(d.oldGold);
+    setBcUse(Object.fromEntries(Object.entries(d.bcUse).filter(([id]) => bcs.some((bc) => bc.id === id))));
+    setReturnUse(Object.fromEntries(Object.entries(d.returnUse).filter(([id]) => returnable.some((row) => row.lineId === id))));
+    setReturnExcess(d.returnExcess);
+    setLendUse(null);
+    setDiscount(d.discount);
+    setPaidAmt(d.paidAmt);
+    setMode(d.mode);
+    setPaymentDate(d.paymentDate);
+    setLaterPayment(d.laterPayment);
+    setBillTime(d.billTime);
+    setDraftDropped(dropped);
+    draft.accept();
+  };
+  const draftSummary = (() => {
+    if (!draft.offer) return "";
+    const d = draft.offer.data;
+    const who = d.customerId === "new" ? d.newCustomerName : customers.find((c) => c.id === d.customerId)?.name;
+    const count = (n: number, one: string, many: string) => (n ? `${n} ${n === 1 ? one : many}` : null);
+    return [who || "No customer yet", count(d.lines.length, "piece", "pieces"), count(d.looseLines.length, "loose lot", "loose lots"),
+      count(d.miscLines.length, "misc item", "misc items"), count(d.oldGold.length, "old metal", "old metal"), d.day !== istDate() ? `for ${dateOnly(d.day)}` : null]
+      .filter(Boolean).join(" · ");
+  })();
+  // Started for another day: it can only be continued on that day, at that day's rates.
+  const draftElsewhere = draft.offer && draft.offer.data.day !== draftDay ? draft.offer.data.day : null;
+
   // Another customer's money held is not theirs to spend: start again from as much as the bill takes.
   const chooseCustomer = (id: string) => {
     if (id !== customerId) setReturnUse({});
@@ -372,6 +433,7 @@ export function SaleForm({
     const res = edit ? await editSale(edit.id, payload, reason) : await createSale(payload);
 
     if (res.success) {
+      draft.clear();
       if (onSaved) onSaved();
       else {
         router.push(`/sales/${res.id}`);
@@ -393,6 +455,21 @@ export function SaleForm({
   return (
     <form onSubmit={handleSubmit} className="grid grid-cols-1 items-start gap-6 lg:grid-cols-[minmax(0,1fr)_21rem]">
       <div className="space-y-6">
+        {draft.offer && (
+          <DraftBanner
+            savedAt={draft.offer.savedAt}
+            summary={draftSummary}
+            onContinue={draftElsewhere ? undefined : continueDraft}
+            onDiscard={draft.discard}
+            note={draftElsewhere && (
+              <>It was started for {dateOnly(draftElsewhere)} and is priced at that day&apos;s rates.{" "}
+                <a href={draftElsewhere === istDate() ? "/sales/new" : `/sales/new?date=${draftElsewhere}`} className={linkClass}>Open {dateOnly(draftElsewhere)}</a> to continue it.</>
+            )}
+          />
+        )}
+        {draftDropped.length > 0 && (
+          <Notice tone="warn">The unfinished bill was filled back. Left out, as no longer there: {draftDropped.join(", ")}.</Notice>
+        )}
         {edit && (
           <Notice tone="warn" title="Editing a saved bill">
             Saving puts the bill right everywhere as if it had been entered this way: stock, cash book and the day book of its day.

@@ -22,7 +22,7 @@ export default async function PurchasesPage() {
       fine: bill.fine,
       labour: bill.labour,
       adjustment: bill.adjustment,
-      finePaid: bill.finePaid,
+      finePaid: bill.finePaid, standard: bill.standard, finePure: bill.finePure, billLabour: bill.billLabour, gstPct: bill.gstPct,
       dueDate: bill.dueDate,
       supplierName: entity.name,
       // items on the bill not yet labelled into stock

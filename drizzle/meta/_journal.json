@@ -148,6 +148,20 @@
       "when": 1796304301285,
       "tag": "0020_sale_return",
       "breakpoints": true
+    },
+    {
+      "idx": 21,
+      "version": "7",
+      "when": 1796314543974,
+      "tag": "0021_purchase_fine_pure",
+      "breakpoints": true
+    },
+    {
+      "idx": 22,
+      "version": "7",
+      "when": 1796315152052,
+      "tag": "0022_purchase_gst",
+      "breakpoints": true
     }
   ]
 }

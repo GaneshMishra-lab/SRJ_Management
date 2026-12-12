@@ -43,6 +43,7 @@ export default async function StockPiecePage({ params }: { params: Promise<{ id:
       billId: bill.id,
       billDate: bill.date,
       billStandard: bill.standard,
+      billFinePure: bill.finePure,
       billRate: bill.rate,
       supplierName: entity.name,
       oldAmt: oldItem.amt,
@@ -90,7 +91,7 @@ export default async function StockPiecePage({ params }: { params: Promise<{ id:
   // (on a bill with no rate yet, only its making and extra charges are in rupees).
   const openBills = ret
     ? (await db
-        .select({ id: bill.id, date: bill.date, billAmt: bill.billAmt, paidAmt: bill.paidAmt, rate: bill.rate, fine: bill.fine, labour: bill.labour, finePaid: bill.finePaid, adjustment: bill.adjustment })
+        .select({ id: bill.id, date: bill.date, billAmt: bill.billAmt, paidAmt: bill.paidAmt, rate: bill.rate, fine: bill.fine, labour: bill.labour, finePaid: bill.finePaid, adjustment: bill.adjustment, standard: bill.standard, finePure: bill.finePure, billLabour: bill.billLabour, gstPct: bill.gstPct })
         .from(bill)
         .where(and(eq(bill.supplier, ret.supplier), billOpen))
         .orderBy(asc(bill.date)))
@@ -113,7 +114,8 @@ export default async function StockPiecePage({ params }: { params: Promise<{ id:
   const openApproval = approvals.find((a) => !a.approval.dateBack);
 
   // What the supplier charged for this piece, as the starting point for a return.
-  const purity = STANDARD_PURITY[(piece.billStandard ?? "995") as Standard] ?? 99.5;
+  // The fine is counted as the bill counts it: pure grams, or for an older bill grams of its standard.
+  const purity = piece.billFinePure ? 100 : STANDARD_PURITY[(piece.billStandard ?? "995") as Standard] ?? 99.5;
   const purchaseFine = piece.purchase
     ? round3(((s.netWeight ?? 0) * ((s.melting ?? 0) + (piece.purchase.wastage ?? 0))) / purity)
     : 0;
@@ -140,7 +142,7 @@ export default async function StockPiecePage({ params }: { params: Promise<{ id:
   if (piece.billId && piece.purchase) {
     costThen = piece.purchase.amt ?? 0;
     const { fine } = pieceCost(costParts, piece.billRate ?? 0, purity);
-    costThenNote = `${grams(fine)} fine at ${inr(piece.billRate)}/g (${piece.billStandard ?? "995"}) on ${dateOnly(piece.billDate)}`;
+    costThenNote = `${grams(fine)} fine${piece.billFinePure ? "" : ` of ${piece.billStandard ?? "995"}`} at ${inr(piece.billRate)}/g of ${piece.billStandard ?? "995"} on ${dateOnly(piece.billDate)}`;
   } else if (opening) {
     if (rateOpened) {
       costThen = pieceCost(costParts, rateOpened.rate).amt;

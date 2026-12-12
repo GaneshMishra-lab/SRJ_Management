@@ -26,6 +26,7 @@ import { closeEmptyLot, looseBalances, looseOfPurchase, lotKey, lotTerms, record
 import { round2, round3 } from "@/lib/pricing";
 import { inr } from "@/lib/format";
 import { lockBill, refreshBill } from "@/lib/purchase-bill";
+import { checkPiecesInStockOn, lesserLot, notBefore, shopDay } from "@/lib/stock-dates";
 
 type Tx = Parameters<Parameters<typeof db.transaction>[0]>[0];
 
@@ -75,7 +76,8 @@ export async function addPurchasedToStock(itemId: string, _prev: FormState, form
       if (existing || inLoose) throw new UserError("This item is already in stock.");
       const huid = await huidOf(tx, formData);
 
-      const [purchase] = await tx.select({ metal: bill.metal }).from(bill).where(eq(bill.id, purchased.bill));
+      const [purchase] = await tx.select({ metal: bill.metal, date: bill.date }).from(bill).where(eq(bill.id, purchased.bill));
+      notBefore(date, purchase?.date, (day) => `This item was bought on ${day}. It cannot go into stock before the day of its bill.`);
       const { label, metal } = await nextLabel(tx, itemTypeId);
       if (metal !== purchase?.metal) throw new UserError(`Choose a ${purchase?.metal?.toLowerCase() ?? "matching"} item type; the bill is for ${purchase?.metal ?? "another metal"}.`);
 
@@ -130,7 +132,8 @@ export async function addPurchasedToLoose(itemId: string, _prev: FormState, form
       const [inLoose] = await tx.select({ id: looseStockLedger.id }).from(looseStockLedger).where(looseOfPurchase(itemId));
       if (existing || inLoose) throw new UserError("This item is already in stock.");
 
-      const [purchase] = await tx.select({ metal: bill.metal }).from(bill).where(eq(bill.id, purchased.bill));
+      const [purchase] = await tx.select({ metal: bill.metal, date: bill.date }).from(bill).where(eq(bill.id, purchased.bill));
+      notBefore(date, purchase?.date, (day) => `This item was bought on ${day}. It cannot go into stock before the day of its bill.`);
       const [type] = await tx.select().from(itemType).where(eq(itemType.id, itemTypeId));
       if (!type?.loose) throw new UserError("Choose an item type that is kept loose by weight.");
       if (type.metal !== purchase?.metal) throw new UserError(`Choose a ${purchase?.metal?.toLowerCase() ?? "matching"} item type; the bill is for ${purchase?.metal ?? "another metal"}.`);
@@ -285,7 +288,11 @@ export async function moveLooseToMetal(itemTypeId: string, _prev: FormState, for
       if (type.metal !== "Gold" && type.metal !== "Silver") throw new UserError("Only gold or silver can be moved to fine metal.");
       if (type.counted && (!Number.isInteger(pieces) || pieces <= 0)) throw new UserError("Enter how many pieces are being moved.");
 
-      const found = (await looseBalances(tx, [itemTypeId])).find((row) => lotKey(row) === lotKey(lot));
+      // Moved with an earlier date, only what the lot held on that day can go.
+      const found = lesserLot(
+        (await looseBalances(tx, [itemTypeId])).find((row) => lotKey(row) === lotKey(lot)),
+        (await looseBalances(tx, [itemTypeId], shopDay(date))).find((row) => lotKey(row) === lotKey(lot)),
+      );
       if (!found || weight > found.weight) throw new UserError(`That lot has only ${found?.weight ?? 0} g in stock.`);
       if (type.counted && pieces > found.pieces) throw new UserError(`That lot has only ${found.pieces} pieces in stock.`);
 
@@ -385,6 +392,7 @@ export async function sendOnApproval(stockId: string, _prev: FormState, formData
       }
 
       await moveStock(tx, stockId, "stock", "on_approval");
+      await checkPiecesInStockOn(tx, [stockId], date);
       const [approval] = await tx.insert(itemApproval).values({
         item: stockId,
         entity: holder,
@@ -439,6 +447,7 @@ export async function returnToSupplier(stockId: string, _prev: FormState, formDa
     const date = entryDate(formData);
     await db.transaction(async (tx) => {
       const piece = await moveStock(tx, stockId, "stock", "returned_to_supplier");
+      await checkPiecesInStockOn(tx, [stockId], date);
       if (!piece.item) throw new UserError("Only pieces bought from a supplier can be returned to one.");
 
       const [purchase] = await tx
@@ -532,6 +541,7 @@ export async function meltItem(stockId: string, _prev: FormState, formData: Form
     const date = entryDate(formData);
     await db.transaction(async (tx) => {
       const piece = await moveStock(tx, stockId, "stock", "melted");
+      await checkPiecesInStockOn(tx, [stockId], date);
       const [entry] = await tx.insert(langdiLedger).values({
         date,
         metal: piece.metal,
@@ -634,7 +644,7 @@ export async function creditSupplierReturn(returnId: string, _prev: FormState, f
       if (credited.supplier !== ret.supplier) throw new UserError("That bill is not this supplier's.");
       if (amt > position.rupeesDue + 0.005) {
         throw new UserError(position.ratePending
-          ? `That bill has no rate fixed yet, so only ${inr(position.rupeesDue)} of making and extra charges can be credited to it.`
+          ? `That bill has no rate fixed yet, so only ${inr(position.rupeesDue)} of making, labour and GST can be credited to it.`
           : `The credit is more than what is due on that bill (${inr(position.rupeesDue)}).`);
       }
 

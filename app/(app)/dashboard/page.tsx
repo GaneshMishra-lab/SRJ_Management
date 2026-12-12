@@ -61,7 +61,7 @@ export default async function Dashboard() {
   const owedBills = await db
     .select({
       id: bill.id, dueDate: bill.dueDate, what: bill.metal, supplier: entity.name,
-      billAmt: bill.billAmt, paidAmt: bill.paidAmt, rate: bill.rate, fine: bill.fine, labour: bill.labour, adjustment: bill.adjustment, finePaid: bill.finePaid,
+      billAmt: bill.billAmt, paidAmt: bill.paidAmt, rate: bill.rate, fine: bill.fine, labour: bill.labour, adjustment: bill.adjustment, finePaid: bill.finePaid, standard: bill.standard, finePure: bill.finePure, billLabour: bill.billLabour, gstPct: bill.gstPct,
     })
     .from(bill)
     .leftJoin(entity, eq(bill.supplier, entity.id))

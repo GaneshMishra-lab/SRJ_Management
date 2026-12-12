@@ -4,6 +4,7 @@ import { db } from "@/db";
 import { itemPurchased, itemType, looseStockLedger } from "@/db/schema/sales";
 import type { Executor } from "@/lib/ledger";
 import { round3 } from "@/lib/pricing";
+import { istDayRange } from "@/lib/format";
 
 // Loose stock (mani, phuli, nath) is kept in lots: one lot per item type, melting, wastage and
 // making, since those decide what the metal cost. A type "counted in pieces" (phuli, nath) also
@@ -57,7 +58,9 @@ const signedLoose = sql<number>`coalesce(sum(case when ${looseStockLedger.direct
 const signedPieces = sql<number>`coalesce(sum(case when ${looseStockLedger.direction} = 'in' then coalesce(${looseStockLedger.pieces}, 0) else -coalesce(${looseStockLedger.pieces}, 0) end), 0)`;
 
 // Loose stock on hand per lot, leaving out lots that have run down to nothing.
-export async function looseBalances(executor: Pick<typeof db, "select"> = db, typeIds?: string[]) {
+// With `asOfDay` (YYYY-MM-DD), only entries up to the end of that shop day are counted: what the
+// lots held then, for an entry made with an earlier date.
+export async function looseBalances(executor: Pick<typeof db, "select"> = db, typeIds?: string[], asOfDay?: string) {
   const rows = await executor
     .select({
       itemTypeId: itemType.id,
@@ -73,7 +76,10 @@ export async function looseBalances(executor: Pick<typeof db, "select"> = db, ty
     })
     .from(looseStockLedger)
     .innerJoin(itemType, eq(looseStockLedger.itemType, itemType.id))
-    .where(typeIds ? inArray(itemType.id, typeIds) : undefined)
+    .where(and(
+      typeIds ? inArray(itemType.id, typeIds) : undefined,
+      asOfDay ? sql`${looseStockLedger.date} < ${istDayRange(asOfDay).end}` : undefined,
+    ))
     .groupBy(itemType.id, looseStockLedger.melting, looseStockLedger.wastage, looseStockLedger.making)
     .having(sql`${signedLoose} <> 0 or ${signedPieces} <> 0`)
     .orderBy(asc(itemType.name), asc(looseStockLedger.melting), asc(looseStockLedger.wastage), asc(looseStockLedger.making));

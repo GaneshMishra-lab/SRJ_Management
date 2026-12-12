@@ -6,13 +6,16 @@ import { bill, billPayment, supplierFineEntry } from "@/db/schema/sales";
 import { Tx } from "@/lib/entities";
 import { UserError } from "@/lib/form";
 import { round2, round3 } from "@/lib/pricing";
-import { billPosition, MILLIGRAM } from "@/lib/purchase-calc";
+import { billPosition, finePrice, fineStandard, MILLIGRAM, rupeeCharges } from "@/lib/purchase-calc";
 import { isStandard } from "@/lib/metal";
 import type { Standard } from "@/lib/standards";
 
 type Reader = Pick<typeof db, "select">;
 
+// The bar the bill's rate is for, and the supplier asks fine in.
 export const billStandard = (row: { standard: string | null }): Standard => (row.standard && isStandard(row.standard) ? row.standard : "995");
+// The standard the bill's fine, fine paid and fine credits are counted in (lib/purchase-calc).
+export const billFineStandard = (row: { standard: string | null; finePure: boolean }): Standard => fineStandard(billStandard(row), row.finePure);
 
 // Open: rupees still due, or (while the rate is not fixed) fine still owed in grams. Matches
 // billPosition().open, for the lists that pick unpaid bills in the database.
@@ -32,12 +35,13 @@ export async function refreshBill(tx: Tx, billId: string) {
     .from(billPayment)
     .where(eq(billPayment.bill, billId));
   const rate = row.rate && row.rate > 0 ? row.rate : null;
+  const price = finePrice(rate, billStandard(row), row.finePure);
   const finePaid = round3(sums.fine);
   const values = {
     rate,
     finePaid,
-    billAmt: round2((row.labour ?? 0) + (row.adjustment ?? 0) + (row.fine ?? 0) * (rate ?? 0)),
-    paidAmt: round2(sums.cash + finePaid * (rate ?? 0)),
+    billAmt: round2(rupeeCharges({ fine: row.fine ?? 0, price, making: row.labour ?? 0, billLabour: row.billLabour, gstPct: row.gstPct, adjustment: row.adjustment }).charges + (row.fine ?? 0) * price),
+    paidAmt: round2(sums.cash + finePaid * price),
   };
   const [saved] = await tx.update(bill).set({ ...values, updatedAt: new Date() }).where(eq(bill.id, billId)).returning();
   return { row: saved, position: billPosition(saved) };

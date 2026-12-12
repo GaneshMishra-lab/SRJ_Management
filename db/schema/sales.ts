@@ -29,9 +29,10 @@ export const bill = pgTable("bill", {
   // Per gram of fine. Empty while the rate is not fixed yet: the bill then owes its fine in grams,
   // and its making and extra charges in rupees, until a cash payment beyond those fixes the rate.
   rate: rupees("rate"),
-  // A bill owes two things: fine, in grams of its standard, and labour (making and extra charges),
+  // A bill owes two things: fine, in grams (see fine_pure), and labour (making and extra charges),
   // in rupees. bill_amt and paid_amt are both kept in rupees from them by refreshBill (lib/purchase-bill):
-  //   bill_amt = labour + adjustment + fine × rate        paid_amt = cash paid + fine_paid × rate
+  //   bill_amt = labour + adjustment + fine × price      paid_amt = cash paid + fine_paid × price
+  // where price is a gram of fine in rupees: rate × 100 ÷ standard, or the rate for an older bill.
   // so that what is due is bill_amt − paid_amt; with no rate, both leave the fine out.
   billAmt: rupees("bill_amt"),
   fine: grams("fine"),
@@ -39,8 +40,22 @@ export const bill = pgTable("bill", {
   // Rupees put on or taken off the whole bill: minus for a round-off or discount the supplier
   // allows, plus for a charge. Counted with the labour, so rupees pay it first like the labour.
   adjustment: rupees("adjustment"),
-  finePaid: grams("fine_paid"), // fine and langdi given against the bill, in its standard
+  finePaid: grams("fine_paid"), // fine and langdi given against the bill, counted as its fine is
   paidAmt: rupees("paid_amt"),
+  // How the bill's fine is counted. False (bills saved before 2026-12-03): fine = weight ×
+  // (melting + wastage) ÷ standard, in grams of the standard, priced at the rate. True: fine =
+  // weight × (melting + wastage) ÷ 100, in grams of pure metal, whatever the standard; the
+  // standard is the bar the rate is for, so a gram of fine costs rate × 100 ÷ standard. fine,
+  // fine_paid and every payment's fine_credit are then in pure grams. A bill turns true when edited.
+  finePure: boolean("fine_pure").notNull().default(false),
+  // Grams put on or taken off the fine worked out from the items, so that the bill matches the
+  // supplier's paper bill to the milligram. Already counted in fine.
+  fineAdjustment: grams("fine_adjustment"),
+  // Rupees of labour on the whole bill (not on any one item), added after GST and carrying none.
+  billLabour: rupees("bill_labour"),
+  // GST charged by the supplier, in percent of the items' amount (fine at its price, with the
+  // items' making and extra charges); empty for a bill without GST. Owed in rupees, with the labour.
+  gstPct: pct("gst_pct"),
   dueDate: date("due_date", { mode: "string" }), // the day the supplier's credit runs out; empty when none was agreed
 });
 
@@ -71,7 +86,8 @@ export const billPayment = pgTable("bill_payment", {
   mode: text("mode"),
   fineWeight: grams("fine_weight"), // the metal handed over, in its own standard
   standard: text("standard"), // standard of the metal given
-  // For metal modes: the grams of the bill's own standard this takes off the fine owed. Set
+  // For metal modes: the grams this takes off the fine owed, counted as the bill counts its fine
+  // (pure for a fine_pure bill, else its standard). Set
   // exactly when the row is a metal one; cash rows leave it empty.
   fineCredit: grams("fine_credit"),
 });

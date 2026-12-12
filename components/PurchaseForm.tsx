@@ -5,12 +5,15 @@ import { useRouter } from "next/navigation";
 import { createPurchase, createSupplier, editPurchase, PurchasePayload } from "@/app/actions/purchases";
 import { Plus, Trash2, CheckCircle2, Lock } from "lucide-react";
 import { NumField, Segmented } from "@/components/controls";
+import { SearchPicker } from "@/components/SearchPicker";
 import { CreditFields } from "@/components/CreditFields";
 import type { Credit } from "@/components/CreditFields";
 import { Card, Field, Notice, SelectField, SummaryRow } from "@/components/ui";
+import { DraftBanner, useBillDraft } from "@/components/BillDraft";
 import { btn, iconButtonClass, inputClass, labelClass } from "@/lib/styles";
 import { grams, inr, istDate } from "@/lib/format";
-import { billFigures, MILLIGRAM, PAISA } from "@/lib/purchase-calc";
+import { AMOUNT_LEEWAY_PCT, amountLeeway, billFigures, FINE_LEEWAY, finePrice, MILLIGRAM, PAISA } from "@/lib/purchase-calc";
+import { GST_PCT, round2, round3 } from "@/lib/pricing";
 import { STANDARDS, Standard } from "@/lib/standards";
 
 type Supplier = { id: string; name: string | null };
@@ -30,6 +33,9 @@ export type PurchaseEdit = {
     standard: Standard;
     rate: number | null;
     adjustment: number;
+    fineAdjustment: number;
+    billLabour: number;
+    gst: boolean;
     date: string; // YYYY-MM-DD
     time: string; // HH:MM
     paidAmt: number; // paid along with the bill
@@ -39,7 +45,9 @@ export type PurchaseEdit = {
   // Why the supplier cannot change, if it cannot: items in stock, or money set against their accounts.
   supplierLocked: string | null;
   metalLocked: boolean;
-  // Paid later than the bill, in rupees and in fine (in the bill's standard); these stay as they are.
+  // Saved with the older fine formula (÷ standard): saving it again counts its fine in pure grams.
+  oldFormula: boolean;
+  // Paid later than the bill, in rupees and in fine (pure grams); these stay as they are.
   paidLater: { cash: number; fine: number };
 };
 
@@ -86,11 +94,24 @@ export function PurchaseForm({
   const [ratePending, setRatePending] = useState(start ? start.rate === null : false);
   const [credit, setCredit] = useState<Credit>({ creditDays: "", dueDate: "" });
   const [reason, setReason] = useState("");
-  // Rupees on the whole bill, as typed: "-180" for a round-off or discount, "250" for a charge.
-  const [adjustment, setAdjustment] = useState(start?.adjustment ? String(start.adjustment) : "");
-  const adjustmentAmt = Number(adjustment) || 0;
-
   const [standard, setStandard] = useState<Standard>(start?.standard ?? "995");
+  // The fine and amount printed on the supplier's paper bill, as typed. Empty means the bill is as
+  // worked out; otherwise the difference is saved as an adjustment (grams, and rupees).
+  // Labour on the whole bill, in rupees, added after GST; and whether the supplier charges GST.
+  const [billLabour, setBillLabour] = useState(start?.billLabour ? String(start.billLabour) : "");
+  const [gst, setGst] = useState(start?.gst ?? false);
+  const [paperFine, setPaperFine] = useState(() => {
+    if (!start?.fineAdjustment) return "";
+    return String(round3(billFigures(start.items, { standard: start.standard, rate: start.rate }).itemsFine + start.fineAdjustment));
+  });
+  const [paperAmt, setPaperAmt] = useState(() => {
+    if (!start?.adjustment) return "";
+    const was = billFigures(start.items, {
+      standard: start.standard, rate: start.rate, adjustment: start.adjustment, fineAdjustment: start.fineAdjustment,
+      billLabour: start.billLabour, gstPct: start.gst ? GST_PCT : null,
+    });
+    return String(start.rate ? was.billAmt : was.charges);
+  });
   // The bill's own day, for bills entered later. Empty means today.
   const [billDate, setBillDate] = useState(start?.date ?? date ?? "");
   const [billTime, setBillTime] = useState(start?.time ?? "");
@@ -108,10 +129,73 @@ export function PurchaseForm({
   };
 
   const rate = ratePending ? null : formData.rate || null;
+  const base = { standard, rate, billLabour: Number(billLabour) || 0, gstPct: gst ? GST_PCT : null };
+  // As worked out from the items alone, then brought to the paper bill's totals where they are typed.
+  const worked = billFigures(items, base);
+  const fineAdjustment = paperFine.trim() === "" ? 0 : round3(Number(paperFine) - worked.itemsFine);
+  const fineFixed = billFigures(items, { ...base, fineAdjustment });
+  // With a rate the paper amount is the whole bill; without one, only what is owed in rupees.
+  const amountLeewayRs = amountLeeway(rate ? fineFixed.billAmt : fineFixed.charges);
+  const adjustmentAmt = paperAmt.trim() === "" ? 0 : round2(Number(paperAmt) - (rate ? fineFixed.billAmt : fineFixed.charges));
   // The same figures the server saves (lib/purchase-calc).
-  const figures = billFigures(items, standard, rate, adjustmentAmt);
+  const figures = billFigures(items, { ...base, adjustment: adjustmentAmt, fineAdjustment });
   const calculatedItems = figures.lines;
   const anyInShop = items.some((item) => item.inShop);
+
+  // A new bill left half-way is kept in this browser and offered back next time (not for an edit).
+  // The credit days and due date are not kept: they are chosen again.
+  const kept = {
+    formData, ratePending, standard, billLabour, gst, paperFine, paperAmt, billDate, billTime,
+    isNewSupplier, newSupplierName, newSupplierContact, items,
+  };
+  const draft = useBillDraft("purchase", kept, {
+    enabled: !edit,
+    empty: !formData.supplierId && !newSupplierName.trim() && !paperFine && !paperAmt && !billLabour && !formData.paidAmt &&
+      items.every((item) => !item.itemTypeId && !item.grossWeight && !item.melting),
+    // A day book head for one metal does not take a bill of the other.
+    fits: (saved) => !metal || saved.formData.metal === metal,
+  });
+  // Fills the form from the draft. A supplier, item type or order gone since is left blank.
+  const [draftDropped, setDraftDropped] = useState<string[]>([]);
+  const continueDraft = () => {
+    if (!draft.offer) return;
+    const d = draft.offer.data;
+    const dropped: string[] = [];
+    const supplierOk = !d.formData.supplierId || suppliers.some((sup) => sup.id === d.formData.supplierId);
+    if (!supplierOk) dropped.push("the supplier");
+    const typeOk = (id: string) => itemTypes.some((it) => it.id === id && it.metal === d.formData.metal);
+    const orderOk = (id?: string) => !id || orders.some((o) => o.id === id);
+    const restored = d.items.map((item) => {
+      const next = { ...item, id: undefined, inShop: undefined };
+      if (item.itemTypeId && !typeOk(item.itemTypeId)) { next.itemTypeId = ""; dropped.push("an item type"); }
+      if (!orderOk(item.orderId)) { next.orderId = undefined; dropped.push("an order"); }
+      return next;
+    });
+    setFormData({ ...d.formData, supplierId: supplierOk ? d.formData.supplierId : "" });
+    setRatePending(d.ratePending);
+    setStandard(d.standard);
+    setBillLabour(d.billLabour);
+    setGst(d.gst);
+    setPaperFine(d.paperFine);
+    setPaperAmt(d.paperAmt);
+    setBillDate(d.billDate);
+    setBillTime(d.billTime);
+    setIsNewSupplier(d.isNewSupplier);
+    setNewSupplierName(d.newSupplierName);
+    setNewSupplierContact(d.newSupplierContact);
+    setItems(restored.length ? restored : [blankItem()]);
+    setDraftDropped([...new Set(dropped)]);
+    draft.accept();
+  };
+  const draftSummary = (() => {
+    if (!draft.offer) return "";
+    const d = draft.offer.data;
+    const who = d.isNewSupplier ? d.newSupplierName : suppliers.find((sup) => sup.id === d.formData.supplierId)?.name;
+    const filled = d.items.filter((item) => item.itemTypeId || item.grossWeight);
+    const fine = billFigures(filled, { standard: d.standard, rate: null }).itemsFine;
+    return [who || "No supplier yet", d.formData.metal, `${filled.length} item${filled.length === 1 ? "" : "s"}`, fine > 0 ? `${grams(fine)} fine` : null, d.billDate ? `bill date ${d.billDate}` : null]
+      .filter(Boolean).join(" · ");
+  })();
 
   const addItem = () => setItems([...items, blankItem()]);
   const removeItem = (index: number) => {
@@ -123,8 +207,15 @@ export function PurchaseForm({
     setError("");
     if (!isNewSupplier && !formData.supplierId) return setError("Please select a supplier.");
     if (isNewSupplier && !newSupplierName) return setError("Please enter a new supplier name.");
+    const untyped = items.findIndex((item) => !item.itemTypeId);
+    if (untyped >= 0) return setError(`Choose the item type of item ${untyped + 1}.`);
     if (!ratePending && !(formData.rate > 0)) return setError("Enter the rate, or tick that it is not fixed yet.");
     if (edit && !reason.trim()) return setError("Write what was wrong with the bill.");
+    if (billLabour.trim() !== "" && !(Number(billLabour) >= 0)) return setError("Enter the bill's labour in rupees, or leave it empty.");
+    if (paperFine.trim() !== "" && !(Number(paperFine) >= 0)) return setError("Enter the fine on the paper bill in grams, or leave it empty.");
+    if (paperAmt.trim() !== "" && !(Number(paperAmt) >= 0)) return setError("Enter the amount on the paper bill in rupees, or leave it empty.");
+    if (Math.abs(fineAdjustment) > FINE_LEEWAY + MILLIGRAM) return setError(`The fine on the paper bill is ${grams(Math.abs(fineAdjustment))} off the items' fine; at most ${grams(FINE_LEEWAY)} is allowed. Check the items.`);
+    if (Math.abs(adjustmentAmt) > amountLeewayRs + PAISA) return setError(`The amount on the paper bill is ${inr(Math.abs(adjustmentAmt))} off the worked-out amount; at most ${inr(amountLeewayRs)} (${AMOUNT_LEEWAY_PCT}%) is allowed. Check the items.`);
 
     setLoading(true);
 
@@ -145,6 +236,9 @@ export function PurchaseForm({
       ...formData,
       rate,
       adjustment: adjustmentAmt,
+      fineAdjustment,
+      billLabour: Number(billLabour) || 0,
+      gst,
       date: billDate || undefined,
       time: billTime || undefined,
       ...(edit ? {} : credit),
@@ -169,6 +263,7 @@ export function PurchaseForm({
     setLoading(false);
 
     if (res.success) {
+      draft.clear();
       if (onSaved) return onSaved();
       setSaved([]);
       setTimeout(() => {
@@ -199,10 +294,11 @@ export function PurchaseForm({
   }
 
   const metalOrders = orders.filter(o => o.metal === formData.metal);
+  const metalTypes = itemTypes.filter((it) => it.metal === formData.metal);
   // Without a rate only the labour can be paid in rupees now; the fine waits in grams.
   const payable = rate ? figures.billAmt : figures.charges;
   const paidLater = edit?.paidLater ?? { cash: 0, fine: 0 };
-  const rupeesLeft = Math.max(0, payable - formData.paidAmt - paidLater.cash - (rate ? paidLater.fine * rate : 0));
+  const rupeesLeft = Math.max(0, payable - formData.paidAmt - paidLater.cash - paidLater.fine * finePrice(rate, standard));
   const fineLeft = rate ? 0 : Math.max(0, figures.fine - paidLater.fine);
   const owes = rupeesLeft > PAISA || fineLeft > MILLIGRAM;
 
@@ -210,6 +306,15 @@ export function PurchaseForm({
   return (
     <form onSubmit={handleSubmit} className="grid grid-cols-1 items-start gap-6 lg:grid-cols-[minmax(0,1fr)_21rem]">
       <div className="space-y-6">
+        {draft.offer && <DraftBanner savedAt={draft.offer.savedAt} summary={draftSummary} onContinue={continueDraft} onDiscard={draft.discard} />}
+        {draftDropped.length > 0 && (
+          <Notice tone="warn">The unfinished bill was filled back. Left blank, as no longer there: {draftDropped.join(", ")}.</Notice>
+        )}
+        {edit?.oldFormula && (
+          <Notice tone="info" title="Saved with the old fine formula">
+            This bill counted its fine as weight × (melting + wastage) ÷ standard. Saved again, its fine is weight × (melting + wastage) ÷ 100, as on every new bill, and any fine already given on it is counted the same way. The bill amount stays the same.
+          </Notice>
+        )}
         {edit && anyInShop && (
           <Notice tone="info" title="Some items are already in stock">
             Those items stay on the bill with their type and weights. Their melting, wastage, making and extra charges can still be corrected. The supplier and metal stay as they are.
@@ -217,28 +322,39 @@ export function PurchaseForm({
         )}
         <Card title="Bill">
           <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-            <SelectField
-              label="Supplier"
-              className="sm:col-span-2"
-              value={isNewSupplier ? "new" : formData.supplierId}
-              onChange={(e) => {
-                if (e.target.value === "new") {
-                  setIsNewSupplier(true);
-                } else {
-                  setIsNewSupplier(false);
-                  setFormData({...formData, supplierId: e.target.value});
-                }
-              }}
-              disabled={Boolean(edit?.supplierLocked)}
-              hint={edit?.supplierLocked ?? undefined}
-              required={!isNewSupplier}
-            >
-              <option value="">Select a supplier...</option>
-              {suppliers.map(s => (
-                <option key={s.id} value={s.id}>{s.name}</option>
-              ))}
-              {!edit && <option value="new">+ Add new supplier</option>}
-            </SelectField>
+            <div className="sm:col-span-2">
+              {edit?.supplierLocked ? (
+                <div className="space-y-1.5">
+                  <span className={labelClass}>Supplier</span>
+                  <p className="flex h-11 items-center gap-2 text-sm text-fg"><Lock className="h-3.5 w-3.5 text-fg-3" aria-hidden="true" />{suppliers.find((s) => s.id === formData.supplierId)?.name ?? "Supplier"}</p>
+                  <p className="text-[13px] text-fg-3">{edit.supplierLocked}</p>
+                </div>
+              ) : (
+                <SearchPicker
+                  label="Supplier"
+                  items={suppliers}
+                  itemKey={(supplier) => supplier.id}
+                  itemText={(supplier) => supplier.name ?? ""}
+                  renderItem={(supplier) => (
+                    <span className={`min-w-0 flex-1 truncate ${supplier.id === formData.supplierId && !isNewSupplier ? "font-medium" : ""} text-fg`}>{supplier.name}</span>
+                  )}
+                  onPick={(supplier) => {
+                    setIsNewSupplier(false);
+                    setFormData({ ...formData, supplierId: supplier.id });
+                  }}
+                  selected={isNewSupplier ? "New supplier" : (suppliers.find((s) => s.id === formData.supplierId)?.name ?? "")}
+                  extra={edit ? undefined : {
+                    label: "+ Add new supplier",
+                    onPick: (typed) => {
+                      setIsNewSupplier(true);
+                      if (typed) setNewSupplierName(typed);
+                    },
+                  }}
+                  placeholder="Search a supplier by name"
+                  emptyText="No supplier matches."
+                />
+              )}
+            </div>
 
             {isNewSupplier && (
               <>
@@ -308,7 +424,7 @@ export function PurchaseForm({
                 <p className="text-[13px] text-fg-3">The bill owes its fine in grams. Pay it in fine, or fix the rate when paying for it in rupees. Making and extra charges can be paid in rupees any time.</p>
               ) : (
                 <NumField
-                  label={`${formData.metal} rate (₹ per gram fine)`}
+                  label={`${formData.metal} rate (₹ per gram of ${standard})`}
                   type="number"
                   value={formData.rate || ''}
                   onChange={(e) => setFormData({...formData, rate: Number(e.target.value)})}
@@ -320,14 +436,7 @@ export function PurchaseForm({
           </div>
         </Card>
 
-        <Card
-          title="Items"
-          action={
-            <button type="button" onClick={addItem} className={btn("secondary", "sm")}>
-              <Plus className="h-3.5 w-3.5" aria-hidden="true" /> Add item
-            </button>
-          }
-        >
+        <Card title="Items">
           <div className="divide-y divide-line">
             {items.map((item, index) => (
               <div key={item.id ?? `new-${index}`} className="space-y-4 py-5 first:pt-0 last:pb-0">
@@ -347,19 +456,28 @@ export function PurchaseForm({
                 </div>
 
                 <div className="grid grid-cols-2 gap-4 md:grid-cols-4">
-                  <SelectField
-                    label="Item type"
-                    className="col-span-2"
-                    value={item.itemTypeId}
-                    onChange={(e) => handleItemChange(index, "itemTypeId", e.target.value)}
-                    disabled={item.inShop}
-                    required
-                  >
-                    <option value="">Select item type</option>
-                    {itemTypes.filter(it => it.metal === formData.metal).map(it => (
-                      <option key={it.id} value={it.id}>{it.name}</option>
-                    ))}
-                  </SelectField>
+                  <div className="col-span-2">
+                    {item.inShop ? (
+                      <div className="space-y-1.5">
+                        <span className={labelClass}>Item type</span>
+                        <p className="flex h-11 items-center gap-2 text-sm text-fg"><Lock className="h-3.5 w-3.5 text-fg-3" aria-hidden="true" />{itemTypes.find((it) => it.id === item.itemTypeId)?.name ?? "Item type"}</p>
+                      </div>
+                    ) : (
+                      <SearchPicker
+                        label="Item type"
+                        items={metalTypes}
+                        itemKey={(type) => type.id}
+                        itemText={(type) => type.name}
+                        renderItem={(type) => (
+                          <span className={`min-w-0 flex-1 truncate text-fg ${type.id === item.itemTypeId ? "font-medium" : ""}`}>{type.name}</span>
+                        )}
+                        onPick={(type) => handleItemChange(index, "itemTypeId", type.id)}
+                        selected={metalTypes.find((it) => it.id === item.itemTypeId)?.name ?? ""}
+                        placeholder="Search an item type"
+                        emptyText={`No ${formData.metal.toLowerCase()} item type matches.`}
+                      />
+                    )}
+                  </div>
                   <NumField
                     label="Gross weight (g)"
                     type="number"
@@ -427,6 +545,65 @@ export function PurchaseForm({
               </div>
             ))}
           </div>
+          <button type="button" onClick={addItem} className={`mt-5 w-full ${btn("secondary")}`}>
+            <Plus className="h-4 w-4" aria-hidden="true" /> Add item
+          </button>
+        </Card>
+
+        <Card title="Labour and GST">
+          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+            <Field
+              label="Labour on the whole bill (₹)"
+              type="number"
+              step="0.01"
+              min="0"
+              value={billLabour}
+              onChange={(e) => setBillLabour(e.target.value)}
+              placeholder="e.g. 137"
+              hint="Not on any one item. Added after GST."
+            />
+            <div className="space-y-1.5">
+              <span className={labelClass}>GST</span>
+              <label className="flex h-11 items-center gap-2 text-sm text-fg">
+                <input type="checkbox" checked={gst} onChange={(e) => setGst(e.target.checked)} className="h-4 w-4 accent-current" />
+                Supplier charges GST ({GST_PCT}%)
+              </label>
+              <p className="text-[13px] text-fg-3">
+                {gst
+                  ? rate ? `${inr(figures.gst)} on the items' amount. Paid in rupees, even when the fine is paid in bars.` : `${inr(figures.gst)} on the making for now; the GST on the fine is added when the rate is fixed.`
+                  : "On the fine's value and the items' making and extra charges."}
+              </p>
+            </div>
+          </div>
+        </Card>
+
+        <Card title="Totals on the paper bill" hint="Optional. When the supplier's bill differs a little from what the items work out to, type its totals here; the difference is kept as an adjustment, so this bill matches the paper.">
+          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+            <Field
+              label={`Fine on the paper bill (g)`}
+              type="number"
+              step="0.001"
+              min="0"
+              value={paperFine}
+              onChange={(e) => setPaperFine(e.target.value)}
+              placeholder={worked.itemsFine.toFixed(3)}
+              hint={fineAdjustment !== 0
+                ? <span className={Math.abs(fineAdjustment) > FINE_LEEWAY + MILLIGRAM ? "text-bad" : undefined}>Worked out {grams(worked.itemsFine)}: adjustment {fineAdjustment < 0 ? "−" : "+"}{grams(Math.abs(fineAdjustment))} (at most ± {grams(FINE_LEEWAY)})</span>
+                : `Worked out ${grams(worked.itemsFine)}. May differ by up to ± ${grams(FINE_LEEWAY)}.`}
+            />
+            <Field
+              label={rate ? "Amount on the paper bill (₹)" : "Making and extra on the paper bill (₹)"}
+              type="number"
+              step="0.01"
+              min="0"
+              value={paperAmt}
+              onChange={(e) => setPaperAmt(e.target.value)}
+              placeholder={(rate ? fineFixed.billAmt : fineFixed.charges).toFixed(2)}
+              hint={adjustmentAmt !== 0
+                ? <span className={Math.abs(adjustmentAmt) > amountLeewayRs + PAISA ? "text-bad" : undefined}>Worked out {inr(rate ? fineFixed.billAmt : fineFixed.charges)}: adjustment {adjustmentAmt < 0 ? "−" : "+"}{inr(Math.abs(adjustmentAmt))} (at most ± {inr(amountLeewayRs)}, {AMOUNT_LEEWAY_PCT}%)</span>
+                : `Worked out ${inr(rate ? fineFixed.billAmt : fineFixed.charges)}. May differ by up to ± ${inr(amountLeewayRs)} (${AMOUNT_LEEWAY_PCT}%).${rate ? "" : " The fine waits for the rate."}`}
+            />
+          </div>
         </Card>
 
         {edit && (
@@ -443,21 +620,12 @@ export function PurchaseForm({
       <aside className="lg:sticky lg:top-24">
         <Card title="Payment">
           <div className="space-y-4">
-            <Field
-              label="Adjustment (₹)"
-              type="number"
-              step="0.01"
-              value={adjustment}
-              onChange={(e) => setAdjustment(e.target.value)}
-              placeholder="e.g. -180"
-              hint="On the whole bill: minus for a round-off or discount, plus for a charge."
-            />
             <NumField
               label={edit ? "Paid with the bill (₹)" : "Amount paid now (₹)"}
               type="number"
               value={formData.paidAmt || ''}
               onChange={(e) => setFormData({...formData, paidAmt: Number(e.target.value)})}
-              hint={!rate ? `Up to the making and extra charges${adjustmentAmt ? " with the adjustment" : ""}, ${inr(figures.charges)}, until the rate is fixed.` : edit ? "Changes that day's cash book." : undefined}
+              hint={!rate ? `Up to ${inr(figures.charges)} (making, labour, GST and adjustment) until the rate is fixed.` : edit ? "Changes that day's cash book." : undefined}
             />
             <SelectField label="Payment mode" value={formData.mode} onChange={(e) => setFormData({...formData, mode: e.target.value as "cash" | "online"})}>
               <option value="cash">Cash (Vault)</option>
@@ -471,8 +639,18 @@ export function PurchaseForm({
             )}
 
             <dl className="space-y-2 pt-1">
+              {figures.lots.length > 1 && figures.lots.map((lot) => (
+                <SummaryRow
+                  key={`${lot.itemTypeId}|${lot.melting}|${lot.wastage}`}
+                  label={`${itemTypes.find((it) => it.id === lot.itemTypeId)?.name ?? "No type"} · ${lot.melting + lot.wastage}% · item${lot.items.length > 1 ? "s" : ""} ${lot.items.map((i) => i + 1).join(", ")}`}
+                  value={`${grams(lot.netWeight)} → ${grams(lot.fine)}`}
+                />
+              ))}
               <SummaryRow label={`Fine ${formData.metal.toLowerCase()} owed`} value={grams(figures.fine)} />
+              {fineAdjustment !== 0 && <SummaryRow label="of which adjustment" value={`${fineAdjustment < 0 ? "−" : "+"} ${grams(Math.abs(fineAdjustment))}`} />}
               <SummaryRow label="Making and extra charges" value={inr(figures.labour)} />
+              {gst && <SummaryRow label={`GST ${GST_PCT}%${rate ? "" : " (on making, so far)"}`} value={inr(figures.gst)} />}
+              {Number(billLabour) > 0 && <SummaryRow label="Labour on the bill" value={inr(Number(billLabour))} />}
               {adjustmentAmt !== 0 && <SummaryRow label={adjustmentAmt < 0 ? "Adjustment (off)" : "Adjustment (added)"} value={`${adjustmentAmt < 0 ? "−" : "+"} ${inr(Math.abs(adjustmentAmt))}`} />}
               {rate ? <SummaryRow label="Bill amount" value={inr(figures.billAmt)} strong /> : <SummaryRow label="Bill amount" value="Rate not fixed" />}
               <SummaryRow label={edit ? "Paid with the bill" : "Paid now"} value={inr(formData.paidAmt)} tone="ok" />

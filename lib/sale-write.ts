@@ -26,6 +26,7 @@ import { entryDate, isUuid, UserError } from "@/lib/form";
 import { inr, parseDbDate } from "@/lib/format";
 import { isCashMode, locationFor, recordCash } from "@/lib/ledger";
 import { closeEmptyLot, looseBalances, lotKey, lotTerms, recordLoose, WRITE_OFF_LIMIT } from "@/lib/loose";
+import { checkPiecesInStockOn, lesserLot, shopDay } from "@/lib/stock-dates";
 import { priceSaleLine, purityRate, round2, round3 } from "@/lib/pricing";
 import { miscBalances } from "@/lib/misc-stock";
 import { heldFor, payOldDues } from "@/lib/sale-payments";
@@ -173,6 +174,7 @@ export async function writeSale(tx: Tx, userId: number, sale: ParsedSale, rewrit
   if (sold.length !== stockIds.length) {
     throw new UserError("One of these pieces is no longer available. Reload and try again.");
   }
+  await checkPiecesInStockOn(tx, stockIds, date);
   if (stockIds.length > 0) {
     await tx.update(itemApproval)
       .set({ dateBack: date, outcome: "sold", updatedAt: new Date() })
@@ -186,11 +188,14 @@ export async function writeSale(tx: Tx, userId: number, sale: ParsedSale, rewrit
     const types = await tx.select({ id: itemType.id, name: itemType.name, counted: itemType.counted }).from(itemType)
       .where(and(inArray(itemType.id, typeIds), eq(itemType.loose, true)))
       .for("update");
-    const onHand = await looseBalances(tx, typeIds);
+    // A bill dated earlier can only sell what the lot held by the end of that day, and no more than
+    // it holds now.
+    const now = await looseBalances(tx, typeIds);
+    const then = await looseBalances(tx, typeIds, shopDay(date));
     for (const line of loose) {
       const type = types.find((row) => row.id === line.itemTypeId);
       if (!type) throw new UserError("A loose item on this bill is not valid.");
-      const lot = onHand.find((row) => lotKey(row) === lotKey(line));
+      const lot = lesserLot(now.find((row) => lotKey(row) === lotKey(line)), then.find((row) => lotKey(row) === lotKey(line)));
       const have = lot?.weight ?? 0;
       const name = `${type.name} (${lotTerms(line)})`;
       if (type.counted) {
