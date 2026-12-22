@@ -1,4 +1,5 @@
 import Link from "next/link";
+import { CorrectCustomerCard } from "@/components/CorrectCustomerCard";
 import { notFound } from "next/navigation";
 import { and, asc, eq } from "drizzle-orm";
 import { db } from "@/db";
@@ -203,6 +204,7 @@ export default async function BcAccountPage({ params }: { params: Promise<{ id: 
             <Notice tone="info">It can be used from {dateOnly(f.maturesOn)}, when its term has run.</Notice>
           )}
           {row.note && <Notice tone="info">{row.note}</Notice>}
+          {user.role === "owner" && <CorrectCustomerCard kind="bc" id={id} />}
         </div>
       </div>
     </div>

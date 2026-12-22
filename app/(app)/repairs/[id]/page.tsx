@@ -1,4 +1,5 @@
 import { notFound } from "next/navigation";
+import { CorrectCustomerCard } from "@/components/CorrectCustomerCard";
 import { asc, eq } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
 import { db } from "@/db";
@@ -14,7 +15,7 @@ import { dateTime, grams, inr } from "@/lib/format";
 import { round2 } from "@/lib/pricing";
 
 export default async function RepairPage({ params }: { params: Promise<{ id: string }> }) {
-  await getCurrentUser();
+  const user = await getCurrentUser();
   const { id } = await params;
   if (!isUuid(id)) notFound();
 
@@ -102,6 +103,8 @@ export default async function RepairPage({ params }: { params: Promise<{ id: str
             </ActionForm>
           </Card>
         )}
+
+        {user.role === "owner" && <CorrectCustomerCard kind="repair" id={id} />}
       </div>
     </div>
   );

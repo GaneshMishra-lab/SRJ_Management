@@ -1,4 +1,5 @@
 import Link from "next/link";
+import { CorrectCustomerCard } from "@/components/CorrectCustomerCard";
 import { Pencil } from "lucide-react";
 import { notFound } from "next/navigation";
 import { asc, eq } from "drizzle-orm";
@@ -160,6 +161,8 @@ export default async function GoldLoanPage({ params }: { params: Promise<{ id: s
           </ul>
         )}
       </Card>
+
+      {user.role === "owner" && <div className="max-w-2xl"><CorrectCustomerCard kind="gold_loan" id={id} /></div>}
     </div>
   );
 }

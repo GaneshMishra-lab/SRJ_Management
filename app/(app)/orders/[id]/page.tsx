@@ -1,4 +1,5 @@
 import Link from "next/link";
+import { CorrectCustomerCard } from "@/components/CorrectCustomerCard";
 import { notFound } from "next/navigation";
 import { and, asc, eq, isNull } from "drizzle-orm";
 import { db } from "@/db";
@@ -17,7 +18,7 @@ const NEXT_STEP: Record<string, string> = {
 };
 
 export default async function OrderPage({ params }: { params: Promise<{ id: string }> }) {
-  await getCurrentUser();
+  const user = await getCurrentUser();
   const { id } = await params;
   if (!isUuid(id)) notFound();
 
@@ -118,6 +119,8 @@ export default async function OrderPage({ params }: { params: Promise<{ id: stri
             </ActionForm>
           </Card>
         )}
+
+        {user.role === "owner" && <CorrectCustomerCard kind="order" id={id} />}
       </div>
     </div>
   );

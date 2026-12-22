@@ -1,4 +1,5 @@
 import Link from "next/link";
+import { CorrectCustomerCard } from "@/components/CorrectCustomerCard";
 import { notFound } from "next/navigation";
 import { asc, eq } from "drizzle-orm";
 import { db } from "@/db";
@@ -109,6 +110,8 @@ export default async function OldItemPage({ params }: { params: Promise<{ id: st
             </div>
           </Card>
         )}
+
+        {user.role === "owner" && <CorrectCustomerCard kind="old_item" id={id} />}
       </div>
     </div>
   );
