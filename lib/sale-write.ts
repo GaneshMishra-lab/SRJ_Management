@@ -29,6 +29,8 @@ import { closeEmptyLot, looseBalances, lotKey, lotTerms, recordLoose, WRITE_OFF_
 import { checkPiecesInStockOn, lesserLot, shopDay } from "@/lib/stock-dates";
 import { GST_PCT, priceSaleLine, purityRate, round2, round3 } from "@/lib/pricing";
 import { miscBalances } from "@/lib/misc-stock";
+import { type BillDetails, parseBillDetails } from "@/lib/bill-details";
+import { finYearOf, nextBillNo, seriesFor } from "@/lib/bill-number";
 import { heldFor, payOldDues } from "@/lib/sale-payments";
 import { assertNotReturnedFrom, type ExcessTo, isExcessTo, prepareReturns, takeBack, undoReturns } from "@/lib/sale-return";
 
@@ -41,9 +43,14 @@ export type SalePayload = {
   time?: string; // the time on that day (HH:MM); the time now if left out
   customerId?: string;
   newCustomer?: { name: string; contact?: string };
+  // The customer's address, GST No. and PAN as typed on the bill; kept on the customer. Only what
+  // was changed is sent.
+  billDetails?: BillDetails;
   // Delivering an order: its piece must be on the bill and its advance is applied.
   orderId?: string;
-  items: Array<{ stockId: string; rate: number; makingPct: number }>;
+  // weight: what the piece weighs at the sale, when not its tag weight (the scale, or a lock or
+  // hook changed for the customer). The piece is sold either way; the bill is priced on this.
+  items: Array<{ stockId: string; rate: number; makingPct: number; weight?: number | null }>;
   // Loose stock sold by weight out of one lot (type, melting, wastage, making); pieces too for a counted type.
   loose?: Array<{ itemTypeId: string; melting: number; wastage: number; making: number; weight: number; pieces?: number | null; rate: number; makingPct: number }>;
   // Misc items (a stone, say) sold with the metal: quantity × unit price, no GST.
@@ -100,6 +107,10 @@ export function parseSale(payload: SalePayload) {
   if (payload.items.some((item) => !(item.rate > 0) || !(item.makingPct >= 0))) {
     throw new UserError("Every piece needs a rate above zero and a making % of zero or more.");
   }
+  const items = payload.items.map((item) => ({ ...item, weight: item.weight == null ? null : round3(item.weight) }));
+  if (items.some((item) => item.weight !== null && !(item.weight > 0))) {
+    throw new UserError("A piece's weight on the scale must be above zero.");
+  }
   if (loose.some((line) => !isUuid(line.itemTypeId) || !(line.weight > 0) || !(line.rate > 0) || !(line.makingPct >= 0))) {
     throw new UserError("Every loose item needs a weight and a rate above zero, and a making % of zero or more.");
   }
@@ -140,7 +151,8 @@ export function parseSale(payload: SalePayload) {
   if (parseDbDate(paidOn) < parseDbDate(date)) throw new UserError("The payment date cannot be before the bill date.");
 
   const gstPct = payload.gst ? GST_PCT : null;
-  return { ...payload, stockIds, loose, misc, discount, paidAmt, fromLend, oldGold, bcs, returns, returnExcess, date, paidOn, gstPct };
+  const billDetails = parseBillDetails(payload.billDetails);
+  return { ...payload, billDetails, items, stockIds, loose, misc, discount, paidAmt, fromLend, oldGold, bcs, returns, returnExcess, date, paidOn, gstPct };
 }
 export type ParsedSale = ReturnType<typeof parseSale>;
 
@@ -167,6 +179,12 @@ export async function writeSale(tx: Tx, userId: number, sale: ParsedSale, rewrit
     }).returning();
     await logAudit(tx, userId, { tableName: "entity", recordId: customer.id, action: "insert", newValues: customer });
     customerId = customer.id;
+  }
+  if (Object.keys(sale.billDetails).length > 0) {
+    const [before] = await tx.select({ address: entity.address, gstin: entity.gstin, pan: entity.pan }).from(entity).where(eq(entity.id, customerId)).for("update");
+    if (!before) throw new UserError("Customer not found.");
+    await tx.update(entity).set({ ...sale.billDetails, updatedAt: new Date() }).where(eq(entity.id, customerId));
+    await logAudit(tx, userId, { tableName: "entity", recordId: customerId, action: "update", oldValues: before, newValues: { ...before, ...sale.billDetails } });
   }
 
   // Claim the pieces; only ones in the shop or out on approval can be sold.
@@ -254,13 +272,18 @@ export async function writeSale(tx: Tx, userId: number, sale: ParsedSale, rewrit
     }
   }
 
+  // A piece is priced on what it weighs at the sale; that is kept on the line only when it is not
+  // the tag's weight.
   const lines = sale.items.map((item) => {
     const rate = bookedRates.get(item.stockId) ?? round2(item.rate);
+    const tag = pieces.get(item.stockId)?.netWeight ?? 0;
+    const billed = item.weight ?? tag;
     return {
       item: item.stockId,
       rate,
       makingPct: item.makingPct,
-      ...priceSaleLine({ netWeight: pieces.get(item.stockId)?.netWeight ?? 0, rate, makingPct: item.makingPct }, gstPct),
+      soldWeight: Math.abs(billed - tag) > 0.0005 ? billed : null,
+      ...priceSaleLine({ netWeight: billed, rate, makingPct: item.makingPct }, gstPct),
     };
   });
   // A loose line is priced the same way, on the weight sold.
@@ -321,7 +344,18 @@ export async function writeSale(tx: Tx, userId: number, sale: ParsedSale, rewrit
   }
   const settled = round2(setOff + onBill + paidOnBill);
 
-  const values = { date, customer: customerId, order: sale.orderId ?? null, computedAmt, discount, totalAmt, gstPct, paidAmt: round2(settled + laterPaid) };
+  // The printed number: kept by a corrected bill unless it moves to the other series (GST put on
+  // or taken off) or into another financial year, when it takes the next number there.
+  const series = seriesFor(gstPct);
+  const finYear = finYearOf(date);
+  const [had] = rewrite
+    ? await tx.select({ billSeries: itemSaleBill.billSeries, finYear: itemSaleBill.finYear, billNo: itemSaleBill.billNo }).from(itemSaleBill).where(eq(itemSaleBill.id, rewrite.id))
+    : [];
+  const billNo = had?.billNo && had.billSeries === series && had.finYear === finYear ? had.billNo : await nextBillNo(tx, series, finYear);
+  const values = {
+    date, customer: customerId, order: sale.orderId ?? null, computedAmt, discount, totalAmt, gstPct, paidAmt: round2(settled + laterPaid),
+    billSeries: series, finYear, billNo,
+  };
   const [saleBill] = rewrite
     ? await tx.update(itemSaleBill).set({ ...values, updatedAt: new Date() }).where(eq(itemSaleBill.id, rewrite.id)).returning()
     : await tx.insert(itemSaleBill).values(values).returning();

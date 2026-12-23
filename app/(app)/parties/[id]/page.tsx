@@ -9,6 +9,7 @@ import { bill, fineTrade, goldLoan, itemApproval, itemOrder, itemRepairing, item
 import { Card, DataTable, DateField, Empty, Field, PageHeader, SelectField, Stats, StatusBadge } from "@/components/ui";
 import { ActionForm } from "@/components/ActionForm";
 import { takeBackFineHeld } from "@/app/actions/purchases";
+import { updateBillDetails } from "@/app/actions/parties";
 import { billPosition, dueText } from "@/lib/purchase-calc";
 import { fineHeld } from "@/lib/purchase-bill";
 import { getCurrentUser } from "@/lib/dal";
@@ -340,6 +341,18 @@ export default async function PartyPage({ params }: { params: Promise<{ id: stri
         { name: "Shop owes", value: inr(totals.shopOwes), tone: totals.shopOwes > 0 ? "bad" : undefined },
         { name: "On record since", value: dateOnly(person.createdAt) },
       ]} />
+
+      {person.type !== "supplier" && (
+        <Card title="Details on bills" hint="Printed on this customer's Tax Invoices. Leave empty what you do not have.">
+          <ActionForm action={updateBillDetails.bind(null, id)} submitLabel="Save details" tone="secondary">
+            <Field label="Address" name="address" type="text" defaultValue={person.address ?? ""} placeholder="e.g. Room 4, Sai Krupa, Virar (W)" />
+            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+              <Field label="GSTIN" name="gstin" type="text" defaultValue={person.gstin ?? ""} placeholder="e.g. 27ABCDE1234F1Z5" maxLength={15} />
+              <Field label="PAN" name="pan" type="text" defaultValue={person.pan ?? ""} placeholder="e.g. ABCDE1234F" maxLength={10} />
+            </div>
+          </ActionForm>
+        </Card>
+      )}
 
       {logins.length > 0 && (
         <Card title="App login">

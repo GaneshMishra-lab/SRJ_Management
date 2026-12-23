@@ -11,10 +11,11 @@ import { NumField } from "@/components/controls";
 import { PieceSearch } from "@/components/PieceSearch";
 import { SearchPicker } from "@/components/SearchPicker";
 import { useReportBillFilled } from "@/components/BillDateForm";
+import type { BillDetails } from "@/lib/bill-details";
 import { DraftBanner, useBillDraft } from "@/components/BillDraft";
 import { btn, iconButtonClass, labelClass, linkClass } from "@/lib/styles";
 
-type Customer = { id: string; name: string | null; type: string | null };
+type Customer = { id: string; name: string | null; type: string | null; address?: string | null; gstin?: string | null; pan?: string | null };
 type Piece = {
   id: string;
   label: number | null;
@@ -26,7 +27,8 @@ type Piece = {
   grossWeight?: number | null;
   huid?: string | null;
 };
-type Line = { stockId: string; rate: number; makingPct: number };
+// weight: what the piece weighs at the sale when not its tag weight; left out, the tag's.
+type Line = { stockId: string; rate: number; makingPct: number; weight?: number | null };
 // Loose metal (mani) on hand: one choice per type and melting, sold by weight.
 type Loose = {
   itemTypeId: string;
@@ -105,6 +107,7 @@ type ReturnLine = {
   name: string;
   metal: string | null;
   weight: number;
+  tagWeight: number | null; // billed at other than this tag weight; it comes back under the tag
   melting: number;
   paid: number;
   gst: number;
@@ -199,6 +202,14 @@ export function SaleForm({
   const [newCustomerName, setNewCustomerName] = useState("");
   const [newCustomerContact, setNewCustomerContact] = useState("");
   const isNewCustomer = customerId === "new";
+  // Printed on the bill and kept on the customer. Only what is typed here; the rest shows from the
+  // customer's record.
+  const [billDetails, setBillDetails] = useState<BillDetails>({});
+  const onRecord = customers.find((c) => c.id === customerId);
+  const detail = (field: keyof BillDetails) => ({
+    value: billDetails[field] ?? onRecord?.[field] ?? "",
+    onChange: (e: React.ChangeEvent<HTMLInputElement>) => setBillDetails({ ...billDetails, [field]: e.target.value }),
+  });
 
   const [lines, setLines] = useState<Line[]>(start?.lines ?? []);
   const [looseLines, setLooseLines] = useState<LooseLine[]>(start?.looseLines ?? []);
@@ -244,7 +255,7 @@ export function SaleForm({
   // It is priced at its own day's rates, so it is continued only on that day.
   const draftDay = date ?? istDate();
   const kept = {
-    day: draftDay, customerId, newCustomerName, newCustomerContact, lines, looseLines, orderId, oldGold, miscLines,
+    day: draftDay, customerId, newCustomerName, newCustomerContact, billDetails, lines, looseLines, orderId, oldGold, miscLines,
     bcUse, returnUse, returnExcess, discount, gst, paidAmt, mode, paymentDate, laterPayment, billTime,
   };
   const draft = useBillDraft("sale", kept, {
@@ -270,6 +281,7 @@ export function SaleForm({
     setCustomerId(customerOk ? d.customerId : "");
     setNewCustomerName(d.newCustomerName);
     setNewCustomerContact(d.newCustomerContact);
+    setBillDetails(customerOk ? d.billDetails ?? {} : {});
     setOrderId(orderOk ? d.orderId : "");
     setLines(keep(d.lines, (line) => pieceById.has(line.stockId), "piece(s) no longer in stock"));
     setLooseLines(keep(d.looseLines, (line) => looseByKey.has(looseKey(line)), "loose lot(s) no longer in stock"));
@@ -303,7 +315,10 @@ export function SaleForm({
 
   // Another customer's money held is not theirs to spend: start again from as much as the bill takes.
   const chooseCustomer = (id: string) => {
-    if (id !== customerId) setReturnUse({});
+    if (id !== customerId) {
+      setReturnUse({});
+      setBillDetails({});
+    }
     setCustomerId(id);
     setLendUse(null);
   };
@@ -367,13 +382,15 @@ export function SaleForm({
     return round2((old.weight * old.melting * fineRate) / 100);
   };
 
-  const updateLine = (index: number, field: "rate" | "makingPct", value: number) => {
+  const updateLine = (index: number, field: "rate" | "makingPct" | "weight", value: number | null) => {
     setLines(lines.map((line, i) => (i === index ? { ...line, [field]: value } : line)));
   };
 
+  // A piece is priced on its weight at the sale: the tag's unless another was entered.
+  const billedWeight = (line: Line) => line.weight ?? pieceById.get(line.stockId)?.netWeight ?? 0;
   const priced = lines.map((line) => ({
     ...line,
-    ...priceSaleLine({ netWeight: pieceById.get(line.stockId)?.netWeight ?? 0, rate: line.rate, makingPct: line.makingPct }, gstPct),
+    ...priceSaleLine({ netWeight: billedWeight(line), rate: line.rate, makingPct: line.makingPct }, gstPct),
   }));
   const pricedLoose = looseLines.map((line) => ({
     ...line,
@@ -423,6 +440,8 @@ export function SaleForm({
       time: billTime || undefined,
       customerId: isNewCustomer ? undefined : customerId,
       newCustomer: isNewCustomer ? { name: newCustomerName, contact: newCustomerContact } : undefined,
+      // Without GST only the address is asked for, so only it is sent.
+      billDetails: gst ? billDetails : { address: billDetails.address },
       orderId: orderId || undefined,
       items: lines,
       loose: looseLines,
@@ -552,6 +571,18 @@ export function SaleForm({
                 />
               </>
             )}
+
+            {customerId && (
+              <>
+                <Field label="Address (optional)" type="text" {...detail("address")} hint="Printed on the bill and kept for this customer." />
+                {gst && (
+                  <>
+                    <Field label="Purchaser GST No. (optional)" type="text" maxLength={15} {...detail("gstin")} placeholder="e.g. 27ABCDE1234F1Z5" />
+                    <Field label="PAN No. (optional)" type="text" maxLength={10} {...detail("pan")} placeholder="e.g. ABCDE1234F" />
+                  </>
+                )}
+              </>
+            )}
           </div>
         </Card>
 
@@ -589,7 +620,20 @@ export function SaleForm({
                         </button>
                       </div>
                     </div>
-                    <div className="grid grid-cols-2 gap-4 sm:grid-cols-3">
+                    <div className="grid grid-cols-2 gap-4 sm:grid-cols-4">
+                      <NumField
+                        label="Weight on scale (g)"
+                        type="number"
+                        step="0.001"
+                        min="0.001"
+                        value={line.weight === 0 ? "" : billedWeight(line) || ""}
+                        // The tag's weight is kept as "no change", so a bill only records a real difference.
+                        onChange={(e) => {
+                          const typed = e.target.value === "" ? 0 : Number(e.target.value);
+                          updateLine(index, "weight", Math.abs(typed - (piece.netWeight ?? 0)) < 0.0005 ? null : typed);
+                        }}
+                        required
+                      />
                       <NumField
                         label="Rate (₹/g at this purity)"
                         type="number"
@@ -609,7 +653,7 @@ export function SaleForm({
                         placeholder="e.g. 12"
                       />
                       <FinalPriceField
-                        netWeight={piece.netWeight ?? 0}
+                        netWeight={billedWeight(line)}
                         rate={line.rate}
                         amt={line.amt}
                         gstPct={gstPct}
@@ -619,6 +663,12 @@ export function SaleForm({
                     <p className="text-[13px] text-fg-3 tabular-nums">
                       Metal {inr(line.metalValue)} · Making {inr(line.makingAmt)}{gst && <> · GST {GST_PCT}% {inr(line.gst)}</>}
                     </p>
+                    {line.weight != null && line.weight > 0 && (
+                      <p className="text-[13px] text-warn tabular-nums">
+                        Tag {grams(piece.netWeight)} → billing {grams(line.weight)} ({line.weight > (piece.netWeight ?? 0) ? "+" : "−"}{grams(Math.abs(round3(line.weight - (piece.netWeight ?? 0))))}).
+                        {" "}The piece is sold all the same; the difference is not recorded elsewhere.
+                      </p>
+                    )}
                   </div>
                 );
               })}
@@ -823,6 +873,7 @@ export function SaleForm({
                         <p className="text-sm font-medium text-fg">{row.name}</p>
                         <p className="text-[13px] text-fg-3">
                           Bill of {dateOnly(row.billDay)} · {row.metal ?? "-"} · {grams(row.weight)} · {row.melting}% · paid {inr(row.paid)}
+                          {row.tagWeight != null && <> · <span className="text-warn">sold at {grams(row.weight)}, tag says {grams(row.tagWeight)}: re-weigh it</span></>}
                           {row.billDue > 0 && <> · <span className="text-warn">{inr(row.billDue)} still owed on that bill</span></>}
                         </p>
                       </div>

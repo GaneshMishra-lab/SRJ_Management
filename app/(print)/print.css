@@ -1,0 +1,237 @@
+/* Printed sale bills, after the shop's bill books. Fixed colours: a bill looks the same in the
+   app's dark theme and on paper. Sized for A5 portrait (148 × 210 mm) with 7 mm margins. */
+
+@page {
+  size: A5 portrait;
+  margin: 7mm;
+}
+
+.print-root {
+  min-height: 100dvh;
+  background: #e7e5e4;
+  padding: 0 0 2rem;
+  color: #1c1917;
+}
+
+.print-toolbar {
+  position: sticky;
+  top: 0;
+  z-index: 10;
+  display: flex;
+  align-items: center;
+  gap: 1rem;
+  margin-bottom: 1.5rem;
+  padding: 0.75rem 1rem;
+  background: var(--color-card, #fff);
+  color: var(--color-fg, #1c1917);
+  border-bottom: 1px solid var(--color-line, #d6d3d1);
+  font-size: 14px;
+}
+.print-toolbar p {
+  flex: 1;
+  margin: 0;
+}
+.print-toolbar p a {
+  text-decoration: underline;
+}
+
+.sheet {
+  position: relative;
+  box-sizing: border-box;
+  width: 148mm;
+  height: 210mm;
+  margin: 0 auto 1.5rem;
+  padding: 7mm;
+  background: #fff;
+  box-shadow: 0 2px 12px rgb(0 0 0 / 0.15);
+}
+/* The artwork keeps its own proportions and fills the sheet as far as they allow. */
+.sheet svg {
+  display: block;
+  width: 100%;
+  height: 100%;
+  font-family: var(--font-inter), system-ui, sans-serif;
+  font-variant-numeric: tabular-nums;
+  fill: #111827;
+}
+
+.stamp {
+  position: absolute;
+  top: 45%;
+  left: 50%;
+  transform: translate(-50%, -50%) rotate(-24deg);
+  padding: 2mm 6mm;
+  border: 1mm solid #b91c1c;
+  border-radius: 2mm;
+  color: #b91c1c;
+  font-size: 30pt;
+  font-weight: 800;
+  letter-spacing: 0.1em;
+  opacity: 0.35;
+  pointer-events: none;
+}
+
+/* ---- Estimate (bill without GST): the red paper book ---- */
+
+.est {
+  --red: #c0392b;
+  display: flex;
+  flex-direction: column;
+  height: auto;
+  min-height: 210mm;
+  color: #1c1917;
+  font-family: var(--font-inter), system-ui, sans-serif;
+  font-size: 8.5pt;
+  line-height: 1.3;
+}
+.est p { margin: 0; }
+.est .small { font-size: 7pt; color: #57534e; }
+.est .r { text-align: right; font-variant-numeric: tabular-nums; }
+.est .c { text-align: center; }
+.est .ink { color: #1c1917; font-weight: 600; }
+.est-head {
+  color: var(--red);
+  border-bottom: 0.4mm solid var(--red);
+  padding-bottom: 1mm;
+}
+.invocation { font-size: 7.5pt; text-align: center; }
+.est-brand {
+  display: grid;
+  grid-template-columns: 27mm 1fr;
+  gap: 2mm;
+  align-items: center;
+}
+.est-mark { display: flex; flex-direction: column; align-items: center; }
+.est-ornament { width: 27mm; height: auto; }
+.est-logo { width: 15mm; height: auto; }
+.est-name {
+  font-family: var(--font-source-serif), Georgia, serif;
+  font-weight: 700;
+  font-size: 19pt;
+  line-height: 1.1;
+  text-align: center;
+}
+.est .est-tag { text-align: center; margin: 0.8mm 0; }
+.est-tag span {
+  display: inline-block;
+  border: 0.35mm solid var(--red);
+  border-radius: 1.5mm;
+  padding: 0 2mm;
+  font-weight: 800;
+  font-size: 9pt;
+}
+.est-spec { font-weight: 800; font-size: 7.5pt; text-align: center; }
+.est-phones { font-weight: 700; font-size: 8pt; text-align: center; }
+.est .est-addr {
+  border-top: 0.3mm solid var(--red);
+  margin-top: 1mm;
+  padding-top: 0.8mm;
+  font-weight: 600;
+  text-align: center;
+}
+.est-meta {
+  display: grid;
+  grid-template-columns: 1fr 52mm;
+  margin-top: 2mm;
+  color: var(--red);
+  font-weight: 700;
+}
+.est-no .ink {
+  font-family: var(--font-geist-mono), monospace;
+  font-size: 11pt;
+  margin-left: 4mm;
+}
+.est-rate { margin-top: 1mm; border: 0.3mm solid var(--red); }
+.est-rate p { padding: 0.8mm 2mm; }
+.est-rate p + p { border-top: 0.3mm solid var(--red); }
+.est .est-line {
+  color: var(--red);
+  font-weight: 700;
+  margin-top: 1.5mm;
+  display: flex;
+  gap: 2mm;
+}
+.est-line .ink { flex: 1; border-bottom: 0.3mm solid var(--red); min-height: 1.3em; }
+.est-table {
+  flex: 1;
+  width: 100%;
+  margin-top: 2.5mm;
+  border: 0.35mm solid var(--red);
+  border-collapse: collapse;
+  table-layout: fixed;
+}
+.est-table .c-ct { width: 11mm; }
+.est-table .c-wt { width: 22mm; }
+.est-table .c-amt { width: 25mm; }
+.est-table th {
+  color: var(--red);
+  font-weight: 800;
+  font-size: 9pt;
+  line-height: 1.1;
+  padding: 1.2mm 1mm;
+  border: 0.35mm solid var(--red);
+}
+.est-table td {
+  padding: 1mm 1.2mm;
+  border-left: 0.35mm solid var(--red);
+  border-right: 0.35mm solid var(--red);
+  vertical-align: top;
+}
+.est-table tr.filler td { height: 100%; }
+.est-table tfoot td { border-top: 0.35mm solid var(--red); }
+.est-table tfoot td.blank { border-top: 0; }
+.est-table tfoot td.tl { text-align: right; color: var(--red); font-weight: 700; padding-right: 2mm; }
+.est-table tfoot tr.total td.tl { font-size: 12pt; font-weight: 800; }
+.est-table tfoot tr.total td.r { font-size: 10pt; font-weight: 800; }
+.est-foot {
+  display: flex;
+  justify-content: space-between;
+  margin-top: 2mm;
+  color: var(--red);
+  font-weight: 700;
+}
+.est-foot .for {
+  text-align: right;
+  font-family: var(--font-source-serif), Georgia, serif;
+  font-size: 10pt;
+}
+.est-foot .proprietor {
+  font-family: var(--font-inter), system-ui, sans-serif;
+  font-size: 8pt;
+  padding-top: 7mm;
+}
+
+@media print {
+  html,
+  body {
+    background: #fff !important;
+    height: auto !important;
+    min-height: 0 !important;
+  }
+  .print-root {
+    background: none;
+    padding: 0;
+    min-height: 0;
+  }
+  .print-toolbar {
+    display: none;
+  }
+  .sheet {
+    width: 134mm;
+    height: 195mm;
+    margin: 0 auto;
+    padding: 0;
+    box-shadow: none;
+    break-inside: avoid;
+    print-color-adjust: exact;
+    -webkit-print-color-adjust: exact;
+  }
+  .est {
+    height: auto;
+    min-height: 195mm;
+    break-inside: auto;
+  }
+  .sheet + .sheet {
+    break-before: page;
+  }
+}

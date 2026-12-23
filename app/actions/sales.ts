@@ -29,6 +29,7 @@ function revalidateSales() {
   revalidatePath("/ledgers");
   revalidatePath("/daybook");
   revalidatePath("/dashboard");
+  revalidatePath("/parties/[id]", "page");
 }
 
 export async function createSale(payload: SalePayload) {

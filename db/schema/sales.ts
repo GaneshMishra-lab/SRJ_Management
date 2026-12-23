@@ -339,7 +339,23 @@ export const itemSaleBill = pgTable("item_sale_bill", {
   // by new cash ledger entries on the day of cancellation.
   cancelledAt: timestamp("cancelled_at", { mode: "string" }),
   cancelReason: text("cancel_reason"),
-});
+  // The printed bill's number: a Tax Invoice (bill with GST) and an estimate (without) each have
+  // their own series, starting again at 1 each financial year (April to March), e.g. 2026-27/12.
+  billSeries: text("bill_series"), // tax, estimate
+  finYear: text("fin_year"), // 2026-27
+  billNo: integer("bill_no"),
+}, (table) => ({
+  billNoUnique: uniqueIndex("item_sale_bill_no_uq").on(table.billSeries, table.finYear, table.billNo),
+}));
+
+// The last number given in each bill series and financial year; the next bill takes last + 1.
+export const billCounter = pgTable("bill_counter", {
+  series: text("series").notNull(),
+  finYear: text("fin_year").notNull(),
+  last: integer("last").notNull(),
+}, (table) => ({
+  seriesYearUnique: uniqueIndex("bill_counter_series_year_uq").on(table.series, table.finYear),
+}));
 
 export const itemSale =pgTable("item_sale", {
   ...auditTimestamps(),
@@ -354,6 +370,10 @@ export const itemSale =pgTable("item_sale", {
   lotWastage: pct("lot_wastage"),
   lotMaking: rupees("lot_making"),
   pieces: integer("pieces"),
+  // A labelled piece weighed at the sale at other than its tag (the scale, or a lock or hook
+  // changed for the customer): the weight billed. Empty when it is the tag's weight. The
+  // difference is not recorded anywhere else.
+  soldWeight: grams("sold_weight"),
   bill: uuid("bill").references(() => itemSaleBill.id),
   rate: rupees("rate"), // purity rate used: daily rate × melting ÷ 100
   makingPct: pct("making_pct"), // wastage included

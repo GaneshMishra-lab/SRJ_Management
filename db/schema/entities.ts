@@ -10,6 +10,10 @@ export const entity = pgTable(
     name: text("name"),
     type: text("type"),
     contact: text("contact"),
+    // Printed on a customer's Tax Invoice when given.
+    address: text("address"),
+    gstin: text("gstin"),
+    pan: text("pan"),
   },
   (table) => ({
     typeCheck: check(

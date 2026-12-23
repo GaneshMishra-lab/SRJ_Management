@@ -169,6 +169,13 @@
       "when": 1797088108497,
       "tag": "0023_sale_gst",
       "breakpoints": true
+    },
+    {
+      "idx": 24,
+      "version": "7",
+      "when": 1798027649573,
+      "tag": "0024_sale_weight_billno",
+      "breakpoints": true
     }
   ]
 }

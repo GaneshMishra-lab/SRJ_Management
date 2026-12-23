@@ -68,7 +68,7 @@ export default async function StockPiecePage({ params }: { params: Promise<{ id:
   // A piece can be billed more than once if an earlier bill was cancelled.
   const sales = await db
     .select({
-      billId: itemSaleBill.id, date: itemSaleBill.date, cancelledAt: itemSaleBill.cancelledAt, amt: itemSale.amt, customerName: entity.name,
+      billId: itemSaleBill.id, date: itemSaleBill.date, cancelledAt: itemSaleBill.cancelledAt, amt: itemSale.amt, soldWeight: itemSale.soldWeight, customerName: entity.name,
       returnedOn: saleReturn.date, returnCredit: saleReturn.amt, returnBill: saleReturn.againstBill,
     })
     .from(itemSale)
@@ -192,7 +192,13 @@ export default async function StockPiecePage({ params }: { params: Promise<{ id:
   for (const sale of sales) {
     timeline.push({
       when: sale.date,
-      text: <>Sold to {sale.customerName ?? "customer"} for {inr(sale.amt)} (<Link href={`/sales/${sale.billId}`} className={linkClass}>bill</Link>)</>,
+      text: (
+        <>
+          Sold to {sale.customerName ?? "customer"} for {inr(sale.amt)}
+          {sale.soldWeight != null && <> at {grams(sale.soldWeight)} on the scale (tag {grams(s.netWeight)})</>}
+          {" "}(<Link href={`/sales/${sale.billId}`} className={linkClass}>bill</Link>)
+        </>
+      ),
     });
     if (sale.cancelledAt) {
       timeline.push({ when: sale.cancelledAt, text: "That sale bill was cancelled; the piece came back into stock" });

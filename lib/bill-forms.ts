@@ -22,7 +22,7 @@ import { cashLedger } from "@/db/schema/ledger";
 
 export async function saleFormData(day: string, againstBill?: string) {
   const customers = await db
-    .select({ id: entity.id, name: entity.name, type: entity.type })
+    .select({ id: entity.id, name: entity.name, type: entity.type, address: entity.address, gstin: entity.gstin, pan: entity.pan })
     .from(entity)
     .where(inArray(entity.type, CUSTOMER_TYPES))
     .orderBy(asc(entity.name));
@@ -321,7 +321,7 @@ export async function saleEditData(id: string) {
   const initial = {
     customerId: bill.customer ?? "",
     orderId: bill.order ?? "",
-    lines: lines.filter((line) => line.item).map((line) => ({ stockId: line.item!, rate: line.rate ?? 0, makingPct: line.makingPct ?? 0 })),
+    lines: lines.filter((line) => line.item).map((line) => ({ stockId: line.item!, rate: line.rate ?? 0, makingPct: line.makingPct ?? 0, weight: line.soldWeight })),
     looseLines: looseLines.map((line) => ({
       itemTypeId: line.itemType!, melting: line.melting ?? 0, wastage: line.lotWastage ?? 0, making: line.lotMaking ?? 0,
       weight: line.weight ?? 0, pieces: line.pieces ?? null, rate: line.rate ?? 0, makingPct: line.makingPct ?? 0,

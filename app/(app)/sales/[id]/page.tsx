@@ -12,6 +12,7 @@ import { RowLink } from "@/components/controls";
 import { Card, DateField, Field, ModeField, Notice, PageHeader, Stats, StatusBadge } from "@/components/ui";
 import { getCurrentUser } from "@/lib/dal";
 import { isUuid } from "@/lib/form";
+import { billNoLabel } from "@/lib/bill-number";
 import { dateOnly, dateTime, grams, inr, istDate, parseDbDate } from "@/lib/format";
 import { round2 } from "@/lib/pricing";
 import { btn, linkClass, rowClass, tdClass, thClass } from "@/lib/styles";
@@ -40,8 +41,11 @@ export default async function SaleBillPage({ params }: { params: Promise<{ id: s
       stockId: itemStock.id,
       label: itemStock.label,
       // A loose line has no stock piece and carries its own weight and melting.
-      netWeight: sql<number | null>`coalesce(${itemStock.netWeight}, ${itemSale.weight})`.mapWith(Number),
+      netWeight: sql<number | null>`coalesce(${itemSale.soldWeight}, ${itemStock.netWeight}, ${itemSale.weight})`.mapWith(Number),
       melting: sql<number | null>`coalesce(${itemStock.melting}, ${itemSale.melting})`.mapWith(Number),
+      // The tag's weight, when the piece was billed at another (soldWeight).
+      tagWeight: itemStock.netWeight,
+      soldWeight: itemSale.soldWeight,
       typeName: itemType.name,
       looseTypeId: itemSale.itemType,
       pieces: itemSale.pieces,
@@ -76,7 +80,7 @@ export default async function SaleBillPage({ params }: { params: Promise<{ id: s
       stockId: itemStock.id,
       typeName: itemType.name,
       pieces: itemSale.pieces,
-      netWeight: sql<number | null>`coalesce(${itemStock.netWeight}, ${itemSale.weight})`.mapWith(Number),
+      netWeight: sql<number | null>`coalesce(${itemSale.soldWeight}, ${itemStock.netWeight}, ${itemSale.weight})`.mapWith(Number),
     })
     .from(saleReturn)
     .innerJoin(itemSale, eq(saleReturn.line, itemSale.id))
@@ -117,8 +121,9 @@ export default async function SaleBillPage({ params }: { params: Promise<{ id: s
             <StatusBadge tone={cancelled ? "bad" : due > 0 ? "warn" : "ok"}>{cancelled ? "Cancelled" : due > 0 ? "Pending" : "Paid"}</StatusBadge>
           </>
         }
-        subtitle={`Sale bill of ${dateOnly(b.date)} · ${withGst ? `GST ${b.gstPct}%` : "No GST"}${sale.customerContact ? ` · ${sale.customerContact}` : ""}`}
+        subtitle={`${withGst ? "Tax invoice" : "Estimate"} ${billNoLabel(b)} of ${dateOnly(b.date)} · ${withGst ? `GST ${b.gstPct}%` : "No GST"}${sale.customerContact ? ` · ${sale.customerContact}` : ""}`}
       >
+        <Link href={`/sales/${id}/print`} className={btn("secondary")} title="Open the bill as printed, to print or save as PDF">Print</Link>
         {!cancelled && user.role === "owner" && (
           <Link href={`/sales/${id}/edit`} className={btn("secondary")} title="Correct a mistake on this bill: pieces, prices, payment, customer or day">Edit bill</Link>
         )}
@@ -180,7 +185,10 @@ export default async function SaleBillPage({ params }: { params: Promise<{ id: s
                       ) : null;
                     })()}
                   </td>
-                  <td className={`${tdClass} text-right tabular-nums`}>{grams(line.netWeight)}</td>
+                  <td className={`${tdClass} text-right tabular-nums`}>
+                    {grams(line.netWeight)}
+                    {line.soldWeight != null && <span className="block text-[13px] text-fg-3">tag {grams(line.tagWeight)}</span>}
+                  </td>
                   <td className={`${tdClass} text-right tabular-nums`}>{inr(line.rate)}</td>
                   <td className={`${tdClass} text-right tabular-nums`}>{inr(line.metalValue)}</td>
                   <td className={`${tdClass} text-right tabular-nums`}>{inr(line.makingAmt)} <span className="text-fg-3">({line.makingPct ?? 0}%)</span></td>
