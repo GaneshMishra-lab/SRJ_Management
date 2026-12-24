@@ -30,7 +30,7 @@ export default async function BcPage() {
       .where(and(gte(bcPayment.date, monthStart), inArray(bcPayment.mode, ["cash", "online"]))),
   ]);
 
-  const open = bcs.filter((row) => row.status === "running" || row.status === "to_mature");
+  const open = bcs.filter((row) => row.status === "running" || row.status === "early_ready" || row.status === "to_mature");
   const ready = bcs.filter((row) => row.status === "ready");
   const used = bcs.filter((row) => row.status === "used");
 
@@ -64,9 +64,11 @@ export default async function BcPage() {
               ? <span key="o" className="font-medium text-bad">{inr(row.arrears)} <span className="font-normal">· {row.monthsDue} mo</span></span>
               : <span key="o" className="text-fg-3">None</span>,
             <span key="n" className="whitespace-nowrap">{row.nextDue ? dateOnly(row.nextDue) : "Paid in full"}</span>,
-            row.status === "to_mature"
+            row.status === "early_ready"
+              ? <StatusBadge key="m" tone="accent">Ready early</StatusBadge>
+              : row.status === "to_mature"
               ? <StatusBadge key="m" tone="accent">Mature it</StatusBadge>
-              : <span key="m" className="whitespace-nowrap">{dateOnly(row.maturesOn)}</span>,
+              : <span key="m" className="whitespace-nowrap">{dateOnly(row.left === 0 ? row.earlyUseOn : row.maturesOn)}</span>,
           ])}
         />
       </div>

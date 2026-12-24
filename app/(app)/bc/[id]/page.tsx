@@ -21,6 +21,7 @@ import { btn, linkClass } from "@/lib/styles";
 
 const STATUS: Record<BcStatus, { label: string; tone: "warn" | "accent" | "ok" | "neutral" }> = {
   running: { label: "Running", tone: "warn" },
+  early_ready: { label: "Paid in full · ready early", tone: "accent" },
   to_mature: { label: "Term over", tone: "accent" },
   ready: { label: "Matured", tone: "ok" },
   used: { label: "Used up", tone: "neutral" },
@@ -90,7 +91,7 @@ export default async function BcAccountPage({ params }: { params: Promise<{ id: 
           { name: "Paid in", value: inr(f.paid), note: `${f.monthsPaid} of ${row.months} instalments` },
           { name: "Overdue", value: inr(f.arrears), note: f.monthsDue > 0 ? `${f.monthsDue} month${f.monthsDue > 1 ? "s" : ""}` : "Nothing overdue", tone: f.arrears > 0 ? "bad" : undefined },
           { name: "Left to pay", value: inr(f.left) },
-          { name: "Worth when paid in full", value: inr(f.term + f.fullBonus), note: `Usable from ${dateOnly(f.maturesOn)}` },
+          { name: "Worth when paid in full", value: inr(f.term + f.fullBonus), note: f.left === 0 && today < f.maturesOn ? `May mature early from ${dateOnly(f.earlyUseOn)}` : `Usable from ${dateOnly(f.maturesOn)}` },
         ]}
       />
 
@@ -169,8 +170,13 @@ export default async function BcAccountPage({ params }: { params: Promise<{ id: 
             </Card>
           )}
 
-          {f.status === "to_mature" && (
-            <Card title="Mature this BC" hint="Fixes what the customer can buy against. After this no more instalments are taken.">
+          {(f.status === "to_mature" || f.status === "early_ready") && (
+            <Card
+              title="Mature this BC"
+              hint={f.status === "early_ready"
+                ? "Paid in full. You can mature it now, four months before its term ends. After this no more instalments are taken."
+                : "Fixes what the customer can buy against. After this no more instalments are taken."}
+            >
               <ActionForm action={matureBc.bind(null, id)} submitLabel="Mature">
                 {f.left > 0 && (
                   <Notice tone="warn">
@@ -201,7 +207,11 @@ export default async function BcAccountPage({ params }: { params: Promise<{ id: 
             </Notice>
           )}
           {f.status === "running" && (
-            <Notice tone="info">It can be used from {dateOnly(f.maturesOn)}, when its term has run.</Notice>
+            <Notice tone="info">
+              {f.left === 0
+                ? `Paid in full. It may be matured for use from ${dateOnly(f.earlyUseOn)}; otherwise it can be used from ${dateOnly(f.maturesOn)}.`
+                : `It can be used from ${dateOnly(f.maturesOn)} when its term has run. If paid in full, it may be matured early from ${dateOnly(f.earlyUseOn)}.`}
+            </Notice>
           )}
           {row.note && <Notice tone="info">{row.note}</Notice>}
           {user.role === "owner" && <CorrectCustomerCard kind="bc" id={id} />}

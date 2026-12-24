@@ -25,8 +25,12 @@ export function addMonths(day: string, months: number) {
 // its whole term has run: a year after the start for a 12-month BC.
 export const dueOn = (terms: Pick<Terms, "startDate">, n: number) => addMonths(terms.startDate, n - 1);
 export const maturesOn = (terms: Pick<Terms, "startDate" | "months">) => addMonths(terms.startDate, terms.months);
+export const earlyUseOn = (terms: Pick<Terms, "startDate" | "months">) => {
+  const fourMonthsEarly = addMonths(maturesOn(terms), -4);
+  return fourMonthsEarly < terms.startDate ? terms.startDate : fourMonthsEarly;
+};
 
-export type BcStatus = "running" | "to_mature" | "ready" | "used";
+export type BcStatus = "running" | "early_ready" | "to_mature" | "ready" | "used";
 
 export function bcFigures(terms: Terms, paid: number, spent: number, today = istDate()) {
   const { instalment, months } = terms;
@@ -36,10 +40,14 @@ export function bcFigures(terms: Terms, paid: number, spent: number, today = ist
   const fallen = Array.from({ length: months }, (_, i) => dueOn(terms, i + 1)).filter((day) => day <= today).length;
   const arrears = round2(Math.max(0, fallen * instalment - paid));
   const monthsPaid = Math.min(months, Math.floor(paid / instalment + 1e-9));
+  const left = round2(Math.max(0, term - paid));
   const matured = Boolean(terms.maturedAt);
   const value = matured ? terms.value ?? 0 : null;
   const balance = matured ? round2((value ?? 0) - spent) : 0;
-  const status: BcStatus = matured ? (balance > 0 ? "ready" : "used") : today >= maturesOn(terms) ? "to_mature" : "running";
+  const status: BcStatus = matured
+    ? balance > 0 ? "ready" : "used"
+    : today >= maturesOn(terms) ? "to_mature"
+      : left === 0 && today >= earlyUseOn(terms) ? "early_ready" : "running";
   return {
     term,
     fullBonus,
@@ -48,9 +56,10 @@ export function bcFigures(terms: Terms, paid: number, spent: number, today = ist
     arrears,
     monthsDue: Math.ceil(arrears / instalment - 1e-9),
     monthsPaid,
-    left: round2(Math.max(0, term - paid)), // still to pay before the term is complete
+    left, // still to pay before the term is complete
     nextDue: !matured && monthsPaid < months ? dueOn(terms, monthsPaid + 1) : null,
     maturesOn: maturesOn(terms),
+    earlyUseOn: earlyUseOn(terms),
     value,
     balance,
     status,

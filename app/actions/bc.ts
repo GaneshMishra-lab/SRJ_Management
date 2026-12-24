@@ -5,7 +5,7 @@ import { revalidatePath } from "next/cache";
 import { redirect } from "next/navigation";
 import { db } from "@/db";
 import { bc, bcPayment, lend, lendEntry } from "@/db/schema/finance";
-import { bcFigures, bcTotals, maturesOn } from "@/lib/bc";
+import { bcFigures, bcTotals, earlyUseOn, maturesOn } from "@/lib/bc";
 import { getCurrentUser, logAudit } from "@/lib/dal";
 import { resolveEntity } from "@/lib/entities";
 import { entryDate, fail, FormState, isUuid, num, text, UserError } from "@/lib/form";
@@ -171,11 +171,15 @@ export async function matureBc(bcId: string, _prev: FormState, formData: FormDat
       const [row] = await tx.select().from(bc).where(eq(bc.id, bcId)).for("update");
       if (!row) throw new UserError("BC not found.");
       if (row.maturedAt) throw new UserError("This BC is already matured.");
-      if (istDate() < maturesOn(row)) throw new UserError(`This BC can be used from ${dateOnly(maturesOn(row))}.`);
       const { paid } = await bcTotals(tx, bcId);
       if (paid <= 0) throw new UserError("Nothing has been paid into this BC.");
 
       const figures = bcFigures(row, paid, 0);
+      const today = istDate();
+      if (today < maturesOn(row)) {
+        if (today < earlyUseOn(row)) throw new UserError(`This BC can be used early from ${dateOnly(earlyUseOn(row))}.`);
+        if (figures.left > 0) throw new UserError("This BC can only be used early when it is paid in full.");
+      }
       const bonus = giveBonus ? figures.fullBonus : 0;
       const value = round2(paid + bonus);
       const maturedAt = new Date().toISOString();
