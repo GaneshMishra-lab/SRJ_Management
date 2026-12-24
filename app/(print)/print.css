@@ -258,7 +258,33 @@
   .blank-controls { display: none; }
   .sheet.blank { margin: 0 auto; box-shadow: none; }
 }
-.blank-edit { margin: 0.5rem 0; }
-.blank-edit summary { cursor: pointer; font-weight: 600; }
-.blank-edit fieldset { display: grid; grid-template-columns: repeat(auto-fill, minmax(11rem, 1fr)); gap: 0.5rem; margin-top: 0.75rem; }
-.blank-edit legend { font-weight: 600; }
+
+/* ---- Changing the text before printing: a panel down the right, the bill staying in view ---- */
+.edit-panel {
+  position: fixed;
+  top: 4.25rem;
+  right: 0.75rem;
+  bottom: 0.75rem;
+  z-index: 20;
+  width: min(21rem, calc(100% - 1.5rem));
+  overflow-y: auto;
+  padding: 0.75rem 1rem 1rem;
+  background: var(--color-card, #fff);
+  color: var(--color-fg, #1c1917);
+  border: 1px solid var(--color-line, #d6d3d1);
+  border-radius: 10px;
+  box-shadow: 0 8px 30px rgb(0 0 0 / 0.2);
+  font-size: 13px;
+}
+.edit-head { display: flex; align-items: center; justify-content: space-between; }
+.edit-head h2 { font-size: 15px; font-weight: 700; }
+.edit-panel fieldset { display: grid; gap: 0.5rem; margin: 0.75rem 0; }
+.edit-panel legend { font-weight: 700; margin-bottom: 0.25rem; }
+.edit-panel p { margin: 0.5rem 0; }
+/* With room for both, the bill moves aside so the panel does not cover it. */
+@media screen and (min-width: 64rem) {
+  .print-root:has(.edit-panel) :is(.sheet, .blank-controls) { margin-right: 23rem; }
+}
+@media print {
+  .edit-panel { display: none; }
+}

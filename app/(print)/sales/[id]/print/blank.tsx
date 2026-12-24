@@ -1,5 +1,6 @@
 import type { PrintBill } from "@/lib/sale-print";
-import { Address, AGAINST, carat, day, itemName, money, paginate, received, rupees, T, taxFigures } from "./shared";
+import { against, estimateRows, type Read } from "./fields";
+import { Address, money, paginate, received, rupees, T, taxFigures } from "./shared";
 
 // Only the values, for a blank page of the shop's bill book: the form itself is already on the
 // paper. All positions are millimetres from the page's top left, read off photos of the blank pages
@@ -25,73 +26,6 @@ function Page({ data, width, height, guides, fit, children }: {
     </article>
   );
 }
-
-// The text on the page can be changed before printing, to add or take off a detail: each value has
-// a key, and what was typed for it stands in place of what the bill says. Weights and money are not
-// among them: those are changed on the bill itself, so the page and the books agree.
-export type Edits = Record<string, string>;
-export type Field = { key: string; label: string; value: string };
-export type FieldGroup = { title: string; fields: Field[] };
-
-const field = (key: string, label: string, value = ""): Field => ({ key, label, value });
-
-// What went against an estimate, then what is left.
-function against(data: PrintBill) {
-  const oldMetal = [...data.oldMetal];
-  const texts = data.payments.filter((payment) => (payment.amt ?? 0) > 0).map((payment) => {
-    const old = payment.mode === "old_item" ? oldMetal.shift() : undefined;
-    const label = old ? `Old ${old.metal?.toLowerCase() ?? "metal"} ${old.weight?.toFixed(3)} g` : AGAINST[payment.mode ?? ""] ?? "Paid";
-    return `${label}: ${money(payment.amt)}`;
-  });
-  if (texts.length > 0) texts.push(`Balance: ${rupees(data.totals.due)}`);
-  return texts;
-}
-
-const estimateRows = ({ lines, misc }: PrintBill) => [
-  ...lines.map((line) => ({ id: line.id, ct: carat(line), name: itemName(line), weight: line.weight.toFixed(3), amt: rupees(line.amt ?? 0) })),
-  ...misc.map((line) => ({
-    id: line.id, ct: "", name: `${line.name ?? "Item"} · ${line.qty} ${line.unit ?? ""}`.trim(), weight: "", amt: rupees(line.amt),
-  })),
-];
-
-// Every value that can be changed, grouped as the panel shows them.
-export function fieldsOf(data: PrintBill): FieldGroup[] {
-  const { bill, customer } = data;
-  const tax = Boolean(bill.gstPct);
-  const name = customer.name ?? "";
-  const header: Field[] = [
-    field("name", "Name", tax || !customer.contact ? name : `${name} (${customer.contact})`),
-    field("address", "Address", customer.address ?? ""),
-    field("date", "Date", day(bill.date)),
-    ...(tax
-      ? [field("gstin", "Purchaser GST No.", customer.gstin ?? ""), field("pan", "PAN No.", customer.pan ?? "")]
-      : [field("rate", "Rate box"), field("m", "M box")]),
-  ];
-  const items = tax
-    ? taxFigures(data).rows.map((row, n) => ({
-        title: `Item ${n + 1}`,
-        fields: [
-          field(`${row.id}.name`, "Description", row.name),
-          field(`${row.id}.note`, "Extra line under it"),
-          field(`${row.id}.hsn1`, "HSN, first line", row.hsn[0]),
-          field(`${row.id}.hsn2`, "HSN, second line", row.hsn[1]),
-          field(`${row.id}.purity`, "Purity", row.purity),
-        ],
-      }))
-    : estimateRows(data).map((row, n) => ({
-        title: `Item ${n + 1}`,
-        fields: [
-          field(`${row.id}.name`, "Particular", row.name),
-          field(`${row.id}.note`, "Extra line under it"),
-          field(`${row.id}.ct`, "CT", row.ct),
-        ],
-      }));
-  const paid = tax ? received(data) : against(data);
-  const payments = paid.length ? [{ title: "Payments", fields: paid.map((text, n) => field(`paid.${n}`, `Line ${n + 1}`, text)) }] : [];
-  return [{ title: "Customer", fields: header }, ...items, ...payments];
-}
-
-type Read = (key: string) => string;
 
 const TAX_GUIDES =
   // purchaser, address, invoice no., date, GST no. and PAN lines
@@ -199,10 +133,8 @@ function BlankEstimate({ data, read }: { data: PrintBill; read: Read }) {
   ));
 }
 
-export function BlankBook({ data, edits }: { data: PrintBill; edits: Edits }) {
+export function BlankBook({ data, read }: { data: PrintBill; read: Read }) {
   const tax = Boolean(data.bill.gstPct);
-  const values = new Map(fieldsOf(data).flatMap((group) => group.fields.map((f) => [f.key, f.value])));
-  const read: Read = (key) => edits[key] ?? values.get(key) ?? "";
   return (
     <>
       {/* Laid out for A4, the printer's own paper setting, with the book page at the top centre: the
