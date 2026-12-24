@@ -1,0 +1,1 @@
+ALTER TABLE "item_sale_bill" ADD COLUMN "book_no" text;

@@ -344,6 +344,9 @@ export const itemSaleBill = pgTable("item_sale_bill", {
   billSeries: text("bill_series"), // tax, estimate
   finYear: text("fin_year"), // 2026-27
   billNo: integer("bill_no"),
+  // The number printed on the bill book's page, when the bill was written onto one. It then stands
+  // as the bill's number.
+  bookNo: text("book_no"),
 }, (table) => ({
   billNoUnique: uniqueIndex("item_sale_bill_no_uq").on(table.billSeries, table.finYear, table.billNo),
 }));

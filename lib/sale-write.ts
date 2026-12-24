@@ -355,6 +355,8 @@ export async function writeSale(tx: Tx, userId: number, sale: ParsedSale, rewrit
   const values = {
     date, customer: customerId, order: sale.orderId ?? null, computedAmt, discount, totalAmt, gstPct, paidAmt: round2(settled + laterPaid),
     billSeries: series, finYear, billNo,
+    // A bill that moves to the other series is no longer on the page it was written on.
+    ...(had && had.billSeries !== series ? { bookNo: null } : {}),
   };
   const [saleBill] = rewrite
     ? await tx.update(itemSaleBill).set({ ...values, updatedAt: new Date() }).where(eq(itemSaleBill.id, rewrite.id)).returning()

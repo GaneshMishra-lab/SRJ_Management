@@ -235,3 +235,30 @@
     break-before: page;
   }
 }
+
+/* ---- Values only, onto a blank page of the bill book ---- */
+.sheet.blank { padding: 0; }
+.blank svg { fill: #000; overflow: visible; }
+.blank .nudge { transform: translate(var(--dx, 0px), var(--dy, 0px)); }
+.blank .guide { display: none; fill: none; stroke: #6b7280; stroke-width: 0.2; }
+.show-guides .blank .guide { display: inline; }
+.blank-controls {
+  max-width: 180mm;
+  margin: 0 auto 1rem;
+  padding: 0.75rem 1rem;
+  background: var(--color-card, #fff);
+  color: var(--color-fg, #1c1917);
+  border-radius: 8px;
+  font-size: 13px;
+}
+.blank-row { display: flex; flex-wrap: wrap; align-items: end; gap: 0.75rem; margin-bottom: 0.5rem; }
+.blank-check { display: flex; align-items: center; gap: 0.35rem; min-height: 2.5rem; }
+.blank-note { margin: 0.25rem 0; }
+@media print {
+  .blank-controls { display: none; }
+  .sheet.blank { margin: 0 auto; box-shadow: none; }
+}
+.blank-edit { margin: 0.5rem 0; }
+.blank-edit summary { cursor: pointer; font-weight: 600; }
+.blank-edit fieldset { display: grid; grid-template-columns: repeat(auto-fill, minmax(11rem, 1fr)); gap: 0.5rem; margin-top: 0.75rem; }
+.blank-edit legend { font-weight: 600; }

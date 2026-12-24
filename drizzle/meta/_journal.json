@@ -176,6 +176,13 @@
       "when": 1798027649573,
       "tag": "0024_sale_weight_billno",
       "breakpoints": true
+    },
+    {
+      "idx": 25,
+      "version": "7",
+      "when": 1798096030961,
+      "tag": "0025_sale_book_no",
+      "breakpoints": true
     }
   ]
 }

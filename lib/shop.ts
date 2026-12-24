@@ -28,8 +28,8 @@ export const whatsappHref = (number: string, text = "Hello, I would like to ask 
 
 // The printed Tax Invoice is the shop's own artwork (public/bill-tax-invoice.svg, from the soft copy
 // the user gave on 2026-12-23, with Virar (West) put right to (East)); only the values are filled in
-// by the app. HSN of jewellery as the shop writes it: gold carries the full 8 digits.
-export const HSN: { Gold: string[]; other: string[] } = { Gold: ["7113", "1910"], other: ["7113"] };
+// by the app. HSN of jewellery as the shop writes it, one part to a line: gold 7113 1910, silver 711 311.
+export const HSN: { Gold: string[]; other: string[] } = { Gold: ["7113", "1910"], other: ["711", "311"] };
 
 // The estimate (bill without GST) is laid out after the shop's red paper book.
 export const estimateBook = {

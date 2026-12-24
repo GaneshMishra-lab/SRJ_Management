@@ -27,6 +27,6 @@ export async function nextBillNo(tx: Tx, series: BillSeries, finYear: string) {
   return row.last;
 }
 
-// As printed: "2026-27/12".
-export const billNoLabel = (bill: { finYear: string | null; billNo: number | null }) =>
-  bill.billNo ? `${bill.finYear}/${bill.billNo}` : "-";
+// As printed: "2026-27/12", or the bill book page's own number once one is written down.
+export const billNoLabel = (bill: { finYear: string | null; billNo: number | null; bookNo?: string | null }) =>
+  bill.bookNo || (bill.billNo ? `${bill.finYear}/${bill.billNo}` : "-");
