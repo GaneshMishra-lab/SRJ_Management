@@ -28,7 +28,7 @@ export async function saleBillForPrint(id: string) {
         loose: sql<boolean>`${itemSale.item} is null`,
         // The weight billed: on the scale at the sale if it differed from the tag, else the tag's;
         // a loose line's own weight.
-        weight: sql<number>`coalesce(${itemSale.soldWeight}, ${itemStock.netWeight}, ${itemSale.weight}, 0)`.mapWith(Number),
+        weight: sql<number>`coalesce(${itemSale.soldWeight}, ${itemSale.tagWeight}, ${itemStock.netWeight}, ${itemSale.weight}, 0)`.mapWith(Number),
         melting: sql<number>`coalesce(${itemStock.melting}, ${itemSale.melting}, 0)`.mapWith(Number),
         metal: sql<string | null>`coalesce(${itemStock.metal}, ${itemType.metal})`,
         rate: itemSale.rate,

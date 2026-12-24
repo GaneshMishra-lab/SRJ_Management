@@ -22,7 +22,7 @@ export default async function SalesPage() {
       amt: itemSale.amt,
       // A loose line (mani) has no stock piece: its metal comes from its type, its weight from the line.
       metal: sql<string | null>`coalesce(${itemStock.metal}, ${itemType.metal})`,
-      weight: sql<number | null>`coalesce(${itemSale.soldWeight}, ${itemStock.netWeight}, ${itemSale.weight})`.mapWith(Number),
+      weight: sql<number | null>`coalesce(${itemSale.soldWeight}, ${itemSale.tagWeight}, ${itemStock.netWeight}, ${itemSale.weight})`.mapWith(Number),
       label: itemStock.label,
       typeName: itemType.name,
       stockId: itemStock.id,

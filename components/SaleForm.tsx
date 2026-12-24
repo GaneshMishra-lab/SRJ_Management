@@ -72,7 +72,7 @@ export type SaleEdit = {
     time: string;
     paymentDate: string;
     laterPaid: number; // received on the bill afterwards; it stays as it is
-    returns: { lineId: string; amt: number }[];
+    returns: { lineId: string; amt: number; weight: number | null }[];
     returnExcess: ExcessTo;
   };
 };
@@ -107,7 +107,8 @@ type ReturnLine = {
   name: string;
   metal: string | null;
   weight: number;
-  tagWeight: number | null; // billed at other than this tag weight; it comes back under the tag
+  stockId: string | null; // a labelled piece, weighed again as it comes back; null for a loose line
+  tagWeight: number | null; // the piece's weight in stock, on its tag
   melting: number;
   paid: number;
   gst: number;
@@ -223,6 +224,10 @@ export function SaleForm({
   const [returnUse, setReturnUse] = useState<Record<string, number>>(
     Object.fromEntries((start?.returns ?? []).map((row) => [row.lineId, row.amt])),
   );
+  // What each piece brought back weighs now, by line; until typed, what it was billed at.
+  const [returnWeight, setReturnWeight] = useState<Record<string, number>>(
+    Object.fromEntries((start?.returns ?? []).flatMap((row) => (row.weight == null ? [] : [[row.lineId, row.weight]]))),
+  );
   const [returnExcess, setReturnExcess] = useState<ExcessTo>(start?.returnExcess ?? "lend");
   const [discount, setDiscount] = useState(start?.discount ?? 0);
   // Whether the bill carries GST: off unless ticked, like a purchase bill.
@@ -256,7 +261,7 @@ export function SaleForm({
   const draftDay = date ?? istDate();
   const kept = {
     day: draftDay, customerId, newCustomerName, newCustomerContact, billDetails, lines, looseLines, orderId, oldGold, miscLines,
-    bcUse, returnUse, returnExcess, discount, gst, paidAmt, mode, paymentDate, laterPayment, billTime,
+    bcUse, returnUse, returnWeight, returnExcess, discount, gst, paidAmt, mode, paymentDate, laterPayment, billTime,
   };
   const draft = useBillDraft("sale", kept, {
     enabled: !edit,
@@ -289,6 +294,7 @@ export function SaleForm({
     setOldGold(d.oldGold);
     setBcUse(Object.fromEntries(Object.entries(d.bcUse).filter(([id]) => bcs.some((bc) => bc.id === id))));
     setReturnUse(Object.fromEntries(Object.entries(d.returnUse).filter(([id]) => returnable.some((row) => row.lineId === id))));
+    setReturnWeight(d.returnWeight ?? {});
     setReturnExcess(d.returnExcess);
     setLendUse(null);
     setDiscount(d.discount);
@@ -449,7 +455,7 @@ export function SaleForm({
       oldGold,
       bcs: bcUsed,
       fromLend,
-      returns: returnsChosen.map((row) => ({ lineId: row.lineId, amt: row.credit })),
+      returns: returnsChosen.map((row) => ({ lineId: row.lineId, amt: row.credit, weight: row.stockId ? returnWeight[row.lineId] ?? row.weight : undefined })),
       returnExcess,
       discount,
       gst,
@@ -865,6 +871,9 @@ export function SaleForm({
               {customerReturnable.map((row) => {
                 const chosen = returnUse[row.lineId] !== undefined;
                 const credit = returnUse[row.lineId] ?? 0;
+                const weighs = returnWeight[row.lineId] ?? row.weight;
+                const tag = row.tagWeight ?? row.weight;
+                const off = round3(weighs - tag);
                 const gst = row.amt > 0 ? round2((row.gst * credit) / row.amt) : 0;
                 return (
                   <li key={row.lineId} className="space-y-3 border-t border-line px-5 py-4">
@@ -873,7 +882,7 @@ export function SaleForm({
                         <p className="text-sm font-medium text-fg">{row.name}</p>
                         <p className="text-[13px] text-fg-3">
                           Bill of {dateOnly(row.billDay)} · {row.metal ?? "-"} · {grams(row.weight)} · {row.melting}% · paid {inr(row.paid)}
-                          {row.tagWeight != null && <> · <span className="text-warn">sold at {grams(row.weight)}, tag says {grams(row.tagWeight)}: re-weigh it</span></>}
+                          {row.tagWeight != null && Math.abs(row.weight - row.tagWeight) > 0.0005 && <> · tag {grams(row.tagWeight)}</>}
                           {row.billDue > 0 && <> · <span className="text-warn">{inr(row.billDue)} still owed on that bill</span></>}
                         </p>
                       </div>
@@ -884,6 +893,7 @@ export function SaleForm({
                           if (chosen) delete next[row.lineId];
                           else next[row.lineId] = row.paid;
                           setReturnUse(next);
+                          if (chosen) setReturnWeight(Object.fromEntries(Object.entries(returnWeight).filter(([id]) => id !== row.lineId)));
                           setLendUse(null);
                         }}
                         className={btn(chosen ? "ghost" : "secondary", "sm")}
@@ -892,6 +902,21 @@ export function SaleForm({
                       </button>
                     </div>
                     {chosen && (
+                      <div className={row.stockId ? "grid grid-cols-1 items-start gap-4 sm:grid-cols-2" : undefined}>
+                      {row.stockId && (
+                        <NumField
+                          label="Weight now (g)"
+                          type="number"
+                          step="0.001"
+                          min="0.001"
+                          value={weighs || ""}
+                          onChange={(e) => setReturnWeight({ ...returnWeight, [row.lineId]: Number(e.target.value) })}
+                          hint={weighs > 0 && Math.abs(off) > 0.0005
+                            ? <span className="text-warn">Tag {grams(tag)} → {grams(weighs)} ({off > 0 ? "+" : "−"}{grams(Math.abs(off))}). It goes into stock at this weight: write a new tag.</span>
+                            : "Weigh it with its kadi or lock on. The credit does not change with the weight."}
+                          required
+                        />
+                      )}
                       <NumField
                         label="Credit given (₹)"
                         type="number"
@@ -903,6 +928,7 @@ export function SaleForm({
                         hint={`At most ${inr(row.paid)}, what was paid for it. GST reversed on the credit note: ${inr(gst)}.`}
                         required
                       />
+                      </div>
                     )}
                   </li>
                 );

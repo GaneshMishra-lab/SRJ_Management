@@ -377,6 +377,9 @@ export const itemSale =pgTable("item_sale", {
   // changed for the customer): the weight billed. Empty when it is the tag's weight. The
   // difference is not recorded anywhere else.
   soldWeight: grams("sold_weight"),
+  // The tag's weight when the piece was sold, written only when the piece's weight in stock is
+  // changed afterwards (itemWeightChange), so that this bill goes on showing what it was made on.
+  tagWeight: grams("tag_weight"),
   bill: uuid("bill").references(() => itemSaleBill.id),
   rate: rupees("rate"), // purity rate used: daily rate × melting ÷ 100
   makingPct: pct("making_pct"), // wastage included
@@ -425,6 +428,22 @@ export const saleReturn = pgTable("sale_return", {
   customer: uuid("customer").references(() => entity.id),
   amt: rupees("amt").notNull(),
   gst: rupees("gst").notNull(),
+});
+
+// A stock piece's weight changed: weighed again as a customer brought it back (against_bill, the
+// bill that took it back), as when a payal comes without its kadi and a spare one is put on, or
+// corrected by the owner. The difference is only a loss or gain; it is not recorded anywhere else.
+export const itemWeightChange = pgTable("item_weight_change", {
+  ...auditTimestamps(),
+  id: uuid("id").defaultRandom().primaryKey(),
+  date: timestamp("date", { mode: "string" }).notNull(),
+  item: uuid("item").notNull().references(() => itemStock.id),
+  againstBill: uuid("against_bill").references(() => itemSaleBill.id),
+  oldGross: grams("old_gross"),
+  oldNet: grams("old_net"),
+  newGross: grams("new_gross").notNull(),
+  newNet: grams("new_net").notNull(),
+  reason: text("reason"),
 });
 
 export const itemRepairing = pgTable("item_repairing", {

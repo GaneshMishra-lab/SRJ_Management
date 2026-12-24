@@ -11,18 +11,19 @@ import {
   itemSaleBill,
   itemStock,
   itemType,
+  itemWeightChange,
   langdiLedger,
   oldItem,
   saleReturn,
   supplierReturn,
   supplierReturnSettlement,
 } from "@/db/schema/sales";
-import { creditSupplierReturn, meltItem, returnFromApproval, returnToSupplier, sendOnApproval, setHuid, settleSupplierReturn, settleSupplierReturnFine } from "@/app/actions/stock";
+import { correctWeight, creditSupplierReturn, meltItem, returnFromApproval, returnToSupplier, sendOnApproval, setHuid, settleSupplierReturn, settleSupplierReturnFine } from "@/app/actions/stock";
 import { Card, DateField, Field, Grams, PageHeader, Percent, Rupees, SelectField, Stats, StatusBadge } from "@/components/ui";
 import { ActionForm } from "@/components/ActionForm";
 import { getCurrentUser } from "@/lib/dal";
 import { isUuid } from "@/lib/form";
-import { dateOnly, dateTime, grams, inr, istDate } from "@/lib/format";
+import { dateOnly, dateTime, grams, inr, istDate, parseDbDate } from "@/lib/format";
 import { BOOKS_OPENED, getCurrentRates } from "@/lib/ledger";
 import { pieceCost, round2, round3 } from "@/lib/pricing";
 import { billPosition } from "@/lib/purchase-calc";
@@ -31,7 +32,7 @@ import { STANDARD_PURITY, Standard } from "@/lib/standards";
 import { inputClass, linkClass, stockStatus } from "@/lib/styles";
 
 export default async function StockPiecePage({ params }: { params: Promise<{ id: string }> }) {
-  await getCurrentUser();
+  const user = await getCurrentUser();
   const { id } = await params;
   if (!isUuid(id)) notFound();
 
@@ -68,7 +69,7 @@ export default async function StockPiecePage({ params }: { params: Promise<{ id:
   // A piece can be billed more than once if an earlier bill was cancelled.
   const sales = await db
     .select({
-      billId: itemSaleBill.id, date: itemSaleBill.date, cancelledAt: itemSaleBill.cancelledAt, amt: itemSale.amt, soldWeight: itemSale.soldWeight, customerName: entity.name,
+      billId: itemSaleBill.id, date: itemSaleBill.date, cancelledAt: itemSaleBill.cancelledAt, amt: itemSale.amt, soldWeight: itemSale.soldWeight, tagWeight: itemSale.tagWeight, customerName: entity.name,
       returnedOn: saleReturn.date, returnCredit: saleReturn.amt, returnBill: saleReturn.againstBill,
     })
     .from(itemSale)
@@ -77,6 +78,8 @@ export default async function StockPiecePage({ params }: { params: Promise<{ id:
     .leftJoin(saleReturn, eq(saleReturn.line, itemSale.id))
     .where(eq(itemSale.item, id))
     .orderBy(asc(itemSaleBill.createdAt));
+
+  const weightChanges = await db.select().from(itemWeightChange).where(eq(itemWeightChange.item, id)).orderBy(asc(itemWeightChange.createdAt));
 
   const [ret] = await db.select().from(supplierReturn).where(eq(supplierReturn.item, id));
   const [settlement] = ret
@@ -132,6 +135,8 @@ export default async function StockPiecePage({ params }: { params: Promise<{ id:
     making: piece.purchase?.making ?? 0,
     extraCharges: piece.purchase?.extraCharges ?? 0,
   };
+  // Its cost when bought is on the weight bought, whatever it weighs since.
+  const boughtParts = { ...costParts, netWeight: piece.purchase?.netWeight || piece.purchase?.grossWeight || costParts.netWeight };
   const [ratesNow, ratesOpened] = await Promise.all([getCurrentRates(), opening ? getCurrentRates(BOOKS_OPENED) : undefined]);
   const rateNow = ratesNow[metal];
   const rateOpened = ratesOpened?.[metal] ?? null;
@@ -141,11 +146,11 @@ export default async function StockPiecePage({ params }: { params: Promise<{ id:
   let costThenNote: React.ReactNode = null;
   if (piece.billId && piece.purchase) {
     costThen = piece.purchase.amt ?? 0;
-    const { fine } = pieceCost(costParts, piece.billRate ?? 0, purity);
+    const { fine } = pieceCost(boughtParts, piece.billRate ?? 0, purity);
     costThenNote = `${grams(fine)} fine${piece.billFinePure ? "" : ` of ${piece.billStandard ?? "995"}`} at ${inr(piece.billRate)}/g of ${piece.billStandard ?? "995"} on ${dateOnly(piece.billDate)}`;
   } else if (opening) {
     if (rateOpened) {
-      costThen = pieceCost(costParts, rateOpened.rate).amt;
+      costThen = pieceCost(boughtParts, rateOpened.rate).amt;
       costThenNote = `Opening stock, at the ${dateOnly(rateOpened.date)} rate of ${inr(rateOpened.rate)}/g`;
     } else {
       costThenNote = <>Opening stock: {rateLink(BOOKS_OPENED)} on the dashboard</>;
@@ -195,7 +200,7 @@ export default async function StockPiecePage({ params }: { params: Promise<{ id:
       text: (
         <>
           Sold to {sale.customerName ?? "customer"} for {inr(sale.amt)}
-          {sale.soldWeight != null && <> at {grams(sale.soldWeight)} on the scale (tag {grams(s.netWeight)})</>}
+          {sale.soldWeight != null && <> at {grams(sale.soldWeight)} on the scale (tag {grams(sale.tagWeight ?? s.netWeight)})</>}
           {" "}(<Link href={`/sales/${sale.billId}`} className={linkClass}>bill</Link>)
         </>
       ),
@@ -204,11 +209,15 @@ export default async function StockPiecePage({ params }: { params: Promise<{ id:
       timeline.push({ when: sale.cancelledAt, text: "That sale bill was cancelled; the piece came back into stock" });
     }
     if (sale.returnBill) {
+      const weighed = weightChanges.find((change) => change.againstBill === sale.returnBill);
       timeline.push({
         when: sale.returnedOn,
-        text: <>Brought back by {sale.customerName ?? "the customer"} for a credit of {inr(sale.returnCredit)}; back in stock (<Link href={`/sales/${sale.returnBill}`} className={linkClass}>bill</Link>)</>,
+        text: <>Brought back by {sale.customerName ?? "the customer"} for a credit of {inr(sale.returnCredit)}; back in stock{weighed && <> at {grams(weighed.newNet)}, weighed again (was {grams(weighed.oldNet)})</>} (<Link href={`/sales/${sale.returnBill}`} className={linkClass}>bill</Link>)</>,
       });
     }
+  }
+  for (const change of weightChanges.filter((row) => !row.againstBill)) {
+    timeline.push({ when: change.date, text: `Weight corrected from ${grams(change.oldNet)} to ${grams(change.newNet)}${change.reason ? ` (${change.reason})` : ""}` });
   }
   if (supplierRet) {
     timeline.push({ when: supplierRet.ret.date, text: `Returned to supplier at ${inr(supplierRet.ret.amt)} / ${grams(supplierRet.ret.fine)} fine` });
@@ -216,6 +225,9 @@ export default async function StockPiecePage({ params }: { params: Promise<{ id:
   if (melt) {
     timeline.push({ when: melt.date, text: `Melted into langdi: ${grams(melt.weight)} at about ${melt.estPurity}% purity` });
   }
+
+  // By time, as corrections fall between sales and returns.
+  if (weightChanges.length > 0) timeline.sort((a, b) => (a.when && b.when ? parseDbDate(a.when).getTime() - parseDbDate(b.when).getTime() : 0));
 
   return (
     <div className="space-y-6">
@@ -255,6 +267,15 @@ export default async function StockPiecePage({ params }: { params: Promise<{ id:
           <Field label="HUID" name="huid" type="text" defaultValue={s.huid ?? ""} maxLength={6} autoCapitalize="characters" autoComplete="off" spellCheck={false} />
         </ActionForm>
       </Card>
+
+      {user.role === "owner" && s.status === "stock" && (
+        <Card title="Correct weight" hint="When the piece weighs other than its tag, as when a kadi was lost or replaced. It keeps its label, and bills already made on it do not change." className="max-w-md">
+          <ActionForm key={s.netWeight ?? 0} action={correctWeight.bind(null, id)} submitLabel="Save weight" tone="secondary">
+            <Grams label="Net weight now (g)" name="weight" defaultValue={s.netWeight ?? undefined} required />
+            <Field label="Reason" name="reason" type="text" required />
+          </ActionForm>
+        </Card>
+      )}
 
       {s.status === "stock" && (
         <div className="grid grid-cols-1 items-start gap-6 lg:grid-cols-3">

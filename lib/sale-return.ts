@@ -21,6 +21,7 @@ import { dateOnly, inr, istDate, parseDbDate } from "@/lib/format";
 import { locationFor, recordCash } from "@/lib/ledger";
 import { looseBalances, lotKey, recordLoose } from "@/lib/loose";
 import { round2 } from "@/lib/pricing";
+import { setPieceWeight, undoReturnWeights } from "@/lib/piece-weight";
 import { heldFor, payDuesFromReturn } from "@/lib/sale-payments";
 
 // A customer bringing back a piece (or a loose line) bought on an earlier bill and taking something
@@ -80,10 +81,10 @@ export async function returnableLines(day: string, againstBill?: string) {
       gst: itemSale.gst,
       label: itemStock.label,
       stockId: itemSale.item,
-      weight: sql<number | null>`coalesce(${itemSale.soldWeight}, ${itemStock.netWeight}, ${itemSale.weight})`.mapWith(Number),
+      weight: sql<number | null>`coalesce(${itemSale.soldWeight}, ${itemSale.tagWeight}, ${itemStock.netWeight}, ${itemSale.weight})`.mapWith(Number),
       pieces: itemSale.pieces,
-      // Billed at other than its tag: the tag's weight, as the piece comes back under it.
-      tagWeight: sql<number | null>`case when ${itemSale.soldWeight} is not null then ${itemStock.netWeight} end`.mapWith(Number),
+      // The piece's weight in stock; it is weighed again as it comes back.
+      tagWeight: itemStock.netWeight,
       melting: sql<number | null>`coalesce(${itemStock.melting}, ${itemSale.melting})`.mapWith(Number),
       typeName: itemType.name,
       metal: sql<string | null>`coalesce(${itemStock.metal}, ${itemType.metal})`,
@@ -110,6 +111,7 @@ export async function returnableLines(day: string, againstBill?: string) {
       name: row.stockId ? `${row.typeName ?? "Piece"} #${row.label ?? "-"}` : `${row.typeName ?? "Loose"}${row.pieces ? ` · ${row.pieces} pcs` : ""}`,
       metal: row.metal,
       weight: row.weight ?? 0,
+      stockId: row.stockId,
       tagWeight: row.tagWeight,
       melting: row.melting ?? 0,
       paid: paidForLine(row, row),
@@ -120,7 +122,8 @@ export async function returnableLines(day: string, againstBill?: string) {
 }
 export type ReturnableLine = Awaited<ReturnType<typeof returnableLines>>[number];
 
-export type ReturnInput = { lineId: string; amt: number };
+// weight: what a labelled piece weighs as it comes back; left out, it keeps its weight in stock.
+export type ReturnInput = { lineId: string; amt: number; weight?: number | null };
 
 // Checks and locks the lines being brought back on a bill of `date` for `customerId`, and works
 // out how much of the credit goes to each earlier bill's own balance. Call before the bill is
@@ -153,7 +156,7 @@ export async function prepareReturns(tx: Tx, customerId: string, date: string, r
     const most = paidForLine(line, bill);
     const amt = round2(input.amt);
     if (!(amt > 0) || amt > most + 0.005) throw new UserError(`The credit for a returned piece must be above zero and at most ${inr(most)}, what was paid for it.`);
-    return { line, bill, amt: Math.min(amt, most), gst: gstIn(Math.min(amt, most), line) };
+    return { line, bill, amt: Math.min(amt, most), gst: gstIn(Math.min(amt, most), line), weight: line.item ? input.weight ?? null : null };
   });
 
   // The credit first clears what is still owed on the piece's own bill.
@@ -194,6 +197,10 @@ export async function takeBack(
       .where(and(inArray(itemStock.id, stockIds), eq(itemStock.status, "sold")))
       .returning({ id: itemStock.id });
     if (back.length !== stockIds.length) throw new UserError("A returned piece is no longer marked as sold. Reload and check it.");
+    // Weighed again: the piece is in stock at its weight now (a lost kadi replaced, say).
+    for (const row of ready.prepared) {
+      if (row.line.item && row.weight != null) await setPieceWeight(tx, userId, { stockId: row.line.item, weight: row.weight, date, againstBill: billId });
+    }
   }
   for (const row of ready.prepared.filter((r) => !r.line.item)) {
     const saved = rows.find((r) => r.line === row.line.id)!;
@@ -285,6 +292,7 @@ export async function undoReturns(tx: Tx, saleId: string) {
       .returning({ id: itemStock.id });
     if (out.length !== stockIds.length) throw new UserError("A piece returned on this bill has since been sold or moved, so the return cannot be undone.");
   }
+  await undoReturnWeights(tx, saleId);
   const looseIds = rows.filter((row) => lines.find((line) => line.id === row.line && !line.item)).map((row) => row.id);
   if (looseIds.length > 0) {
     const moved = await tx.delete(looseStockLedger)

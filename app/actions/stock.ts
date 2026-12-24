@@ -24,6 +24,7 @@ import { entryDate, fail, FormState, isUuid, num, text, UserError } from "@/lib/
 import { isCashMode, locationFor, recordCash } from "@/lib/ledger";
 import { closeEmptyLot, looseBalances, looseOfPurchase, lotKey, lotTerms, recordLoose } from "@/lib/loose";
 import { round2, round3 } from "@/lib/pricing";
+import { setPieceWeight } from "@/lib/piece-weight";
 import { inr } from "@/lib/format";
 import { lockBill, refreshBill } from "@/lib/purchase-bill";
 import { checkPiecesInStockOn, lesserLot, notBefore, shopDay } from "@/lib/stock-dates";
@@ -341,6 +342,26 @@ export async function setLooseCounted(itemTypeId: string, counted: boolean): Pro
   revalidatePath("/inventory");
   revalidatePath(`/inventory/loose/${itemTypeId}`);
   return { success: counted ? "Now counted in pieces as well as weight." : "Now kept by weight alone." };
+}
+
+// The owner's correction of a piece's weight in stock: a kadi lost in the shop, or a piece taken
+// back before returns were weighed.
+export async function correctWeight(stockId: string, _prev: FormState, formData: FormData): Promise<FormState> {
+  const user = await getCurrentUser();
+  if (user.role !== "owner") return { error: "Only the owner can correct a weight." };
+  if (!isUuid(stockId)) return { error: "Piece not found." };
+  const reason = text(formData, "reason");
+  if (!reason) return { error: "Write why the weight is changed." };
+
+  let changed = false;
+  try {
+    changed = await db.transaction((tx) => setPieceWeight(tx, user.id, { stockId, weight: num(formData, "weight"), date: new Date().toISOString(), reason }));
+  } catch (error) {
+    return fail(error, "Could not save the weight.");
+  }
+  if (!changed) return { success: "No change." };
+  revalidateStock(stockId);
+  return { success: "Weight saved. Write a new tag for the piece." };
 }
 
 // The HUID can be put on, corrected or taken off at any point in a piece's life, sold or melted

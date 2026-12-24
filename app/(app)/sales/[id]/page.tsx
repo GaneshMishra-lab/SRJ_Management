@@ -5,7 +5,7 @@ import { db } from "@/db";
 import { entity, miscItem } from "@/db/schema/entities";
 import { lendEntry, loanEntry } from "@/db/schema/finance";
 import { cashLedger } from "@/db/schema/ledger";
-import { itemRepairingPayment, itemSale, itemSaleBill, itemSaleDetails, itemSaleMisc, itemStock, itemType, saleReturn } from "@/db/schema/sales";
+import { itemRepairingPayment, itemSale, itemSaleBill, itemSaleDetails, itemSaleMisc, itemStock, itemType, itemWeightChange, saleReturn } from "@/db/schema/sales";
 import { addSalePayment, cancelSale, discountSaleDue } from "@/app/actions/sales";
 import { ActionForm } from "@/components/ActionForm";
 import { RowLink } from "@/components/controls";
@@ -41,10 +41,10 @@ export default async function SaleBillPage({ params }: { params: Promise<{ id: s
       stockId: itemStock.id,
       label: itemStock.label,
       // A loose line has no stock piece and carries its own weight and melting.
-      netWeight: sql<number | null>`coalesce(${itemSale.soldWeight}, ${itemStock.netWeight}, ${itemSale.weight})`.mapWith(Number),
+      netWeight: sql<number | null>`coalesce(${itemSale.soldWeight}, ${itemSale.tagWeight}, ${itemStock.netWeight}, ${itemSale.weight})`.mapWith(Number),
       melting: sql<number | null>`coalesce(${itemStock.melting}, ${itemSale.melting})`.mapWith(Number),
       // The tag's weight, when the piece was billed at another (soldWeight).
-      tagWeight: itemStock.netWeight,
+      tagWeight: sql<number | null>`coalesce(${itemSale.tagWeight}, ${itemStock.netWeight})`.mapWith(Number),
       soldWeight: itemSale.soldWeight,
       typeName: itemType.name,
       looseTypeId: itemSale.itemType,
@@ -80,13 +80,15 @@ export default async function SaleBillPage({ params }: { params: Promise<{ id: s
       stockId: itemStock.id,
       typeName: itemType.name,
       pieces: itemSale.pieces,
-      netWeight: sql<number | null>`coalesce(${itemSale.soldWeight}, ${itemStock.netWeight}, ${itemSale.weight})`.mapWith(Number),
+      newWeight: itemWeightChange.newNet, // weighed again as it came back
+      netWeight: sql<number | null>`coalesce(${itemSale.soldWeight}, ${itemSale.tagWeight}, ${itemStock.netWeight}, ${itemSale.weight})`.mapWith(Number),
     })
     .from(saleReturn)
     .innerJoin(itemSale, eq(saleReturn.line, itemSale.id))
     .innerJoin(itemSaleBill, eq(saleReturn.fromBill, itemSaleBill.id))
     .leftJoin(itemStock, eq(itemSale.item, itemStock.id))
     .leftJoin(itemType, sql`${itemType.id} = coalesce(${itemStock.itemType}, ${itemSale.itemType})`)
+    .leftJoin(itemWeightChange, and(eq(itemWeightChange.item, itemSale.item), eq(itemWeightChange.againstBill, saleReturn.againstBill)))
     .where(eq(saleReturn.againstBill, id))
     .orderBy(asc(saleReturn.createdAt));
   // Where the credit for them went, besides this bill.
@@ -243,7 +245,10 @@ export default async function SaleBillPage({ params }: { params: Promise<{ id: s
                       </Link>
                     </td>
                     <td className={tdClass}><Link href={`/sales/${row.ret.fromBill}`} className={linkClass}>Bill of {dateOnly(row.fromDate)}</Link></td>
-                    <td className={`${tdClass} text-right tabular-nums`}>{grams(row.netWeight)}</td>
+                    <td className={`${tdClass} text-right tabular-nums`}>
+                      {grams(row.netWeight)}
+                      {row.newWeight != null && <span className="block text-[13px] text-fg-3">in stock at {grams(row.newWeight)}</span>}
+                    </td>
                     <td className={`${tdClass} text-right tabular-nums`}>{inr(round2(row.ret.amt - row.ret.gst))}</td>
                     <td className={`${tdClass} text-right tabular-nums`}>{inr(row.ret.gst)}</td>
                     <td className={`${tdClass} text-right text-fg tabular-nums`}>{inr(row.ret.amt)}</td>

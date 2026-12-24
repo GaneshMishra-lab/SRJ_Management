@@ -62,7 +62,8 @@ export type SalePayload = {
   // Money the shop holds for the customer (their सावकारी account), spent on the bill.
   fromLend?: number;
   // Lines of the customer's earlier bills brought back, and the credit given for each.
-  returns?: Array<{ lineId: string; amt: number }>;
+  // and what a labelled piece weighs now, if that is to change in stock.
+  returns?: Array<{ lineId: string; amt: number; weight?: number | null }>;
   // Where credit beyond this bill and what the customer owes goes: kept for them, or paid back.
   returnExcess?: ExcessTo;
   discount: number;
@@ -140,10 +141,11 @@ export function parseSale(payload: SalePayload) {
   if (bcs.some((use) => !isUuid(use.bcId) || !(use.amt > 0)) || new Set(bcs.map((use) => use.bcId)).size !== bcs.length) {
     throw new UserError("A BC on this bill is not valid.");
   }
-  const returns = (payload.returns ?? []).map((row) => ({ lineId: row.lineId, amt: round2(row.amt) }));
+  const returns = (payload.returns ?? []).map((row) => ({ lineId: row.lineId, amt: round2(row.amt), weight: row.weight == null ? null : round3(Number(row.weight)) }));
   if (returns.some((row) => !isUuid(row.lineId) || !(row.amt > 0)) || new Set(returns.map((row) => row.lineId)).size !== returns.length) {
     throw new UserError("Each returned piece needs a credit above zero, once.");
   }
+  if (returns.some((row) => row.weight !== null && !(row.weight > 0))) throw new UserError("Enter what the returned piece weighs now.");
   const returnExcess: ExcessTo = isExcessTo(payload.returnExcess) ? payload.returnExcess : "lend";
   // The bill, old metal taken in and any payment made with it all carry the bill's own date.
   const date = entryDate(payload.date, payload.time);

@@ -183,6 +183,13 @@
       "when": 1798096030961,
       "tag": "0025_sale_book_no",
       "breakpoints": true
+    },
+    {
+      "idx": 26,
+      "version": "7",
+      "when": 1798113637559,
+      "tag": "0026_return_weight",
+      "breakpoints": true
     }
   ]
 }

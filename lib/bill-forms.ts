@@ -3,7 +3,7 @@ import { and, asc, eq, inArray, isNull, ne, sql } from "drizzle-orm";
 import { db } from "@/db";
 import { entity } from "@/db/schema/entities";
 import { lend, lendEntry, loan, loanEntry } from "@/db/schema/finance";
-import { bill, billPayment, itemOrder, itemPurchased, itemRepairing, itemSale, itemSaleBill, itemSaleDetails, itemSaleMisc, itemStock, itemType, looseStockLedger, oldItem, saleReturn } from "@/db/schema/sales";
+import { bill, billPayment, itemOrder, itemPurchased, itemRepairing, itemSale, itemSaleBill, itemSaleDetails, itemSaleMisc, itemStock, itemType, itemWeightChange, looseStockLedger, oldItem, saleReturn } from "@/db/schema/sales";
 import { billFineStandard, billStandard, tiedToSupplier } from "@/lib/purchase-bill";
 import { convertStandard } from "@/lib/standards";
 import { istDate, istTime, parseDbDate } from "@/lib/format";
@@ -338,7 +338,8 @@ export async function saleEditData(id: string) {
     time: istTime(billAt).slice(0, 5),
     paymentDate: paidOn !== day ? paidOn : "",
     laterPaid: round2(later.reduce((sum, row) => sum + (row.amtPaid ?? 0), 0)),
-    returns: returned.map((row) => ({ lineId: row.line, amt: row.amt })),
+    // A piece brought back starts at its weight in stock now.
+    returns: returned.map((row) => ({ lineId: row.line, amt: row.amt, weight: lists.returnable.find((line) => line.lineId === row.line)?.tagWeight ?? null })),
     // Credit over: kept as सावकारी unless it was paid back.
     returnExcess: keptFromReturn.length === 0 && refund[0] ? (refund[0].location === "vault" ? "cash" as const : "online" as const) : "lend" as const,
   };
@@ -347,8 +348,11 @@ export async function saleEditData(id: string) {
   // The earlier bills' balances as they were before this bill's credit paid them.
   const paidByThis = await db.select({ sale: itemSaleDetails.sale, amt: itemSaleDetails.amtPaid }).from(itemSaleDetails)
     .where(and(eq(itemSaleDetails.returnBill, id), ne(itemSaleDetails.sale, id)));
+  // And the pieces' weights before this bill took them back.
+  const reweighed = await db.select().from(itemWeightChange).where(eq(itemWeightChange.againstBill, id));
   const returnable = lists.returnable.map((row) => ({
     ...row,
+    tagWeight: reweighed.find((change) => change.item === row.stockId)?.oldNet ?? row.tagWeight,
     billDue: round2(row.billDue + paidByThis.filter((paid) => paid.sale === row.billId).reduce((sum, paid) => sum + (paid.amt ?? 0), 0)),
   }));
   return { bill, ...lists, pieces, loose, misc, orders, bcs, held, returnable, returnedFrom: returnedFrom ?? null, initial };
