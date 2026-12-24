@@ -1,11 +1,11 @@
 import Link from "next/link";
 import { CorrectCustomerCard } from "@/components/CorrectCustomerCard";
 import { notFound } from "next/navigation";
-import { and, asc, eq, isNull } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, isNull } from "drizzle-orm";
 import { db } from "@/db";
 import { entity } from "@/db/schema/entities";
 import { itemOrder, itemOrderPayment, itemPurchased, itemSaleBill, itemStock, itemType } from "@/db/schema/sales";
-import { addOrderOldGold, addOrderPayment, advanceOrder } from "@/app/actions/orders";
+import { addOrderOldGold, addOrderPayment, advanceOrder, attachPiece, detachPiece } from "@/app/actions/orders";
 import { ActionForm } from "@/components/ActionForm";
 import { Card, DateField, Grams, linkClass, ModeField, PageHeader, Percent, Rupees, SelectField, Stats, StatusBadge } from "@/components/ui";
 import { getCurrentUser } from "@/lib/dal";
@@ -32,7 +32,7 @@ export default async function OrderPage({ params }: { params: Promise<{ id: stri
   const { order } = row;
   const payments = await db.select().from(itemOrderPayment).where(eq(itemOrderPayment.order, id)).orderBy(asc(itemOrderPayment.date));
   const pieces = await db
-    .select({ id: itemStock.id, label: itemStock.label, typeName: itemType.name, netWeight: itemStock.netWeight })
+    .select({ id: itemStock.id, label: itemStock.label, typeName: itemType.name, netWeight: itemStock.netWeight, status: itemStock.status })
     .from(itemPurchased)
     .innerJoin(itemStock, eq(itemStock.item, itemPurchased.id))
     .leftJoin(itemType, eq(itemStock.itemType, itemType.id))
@@ -45,6 +45,14 @@ export default async function OrderPage({ params }: { params: Promise<{ id: stri
     .where(and(eq(itemPurchased.order, id), isNull(itemStock.id)));
   const [sale] = await db.select({ id: itemSaleBill.id }).from(itemSaleBill).where(and(eq(itemSaleBill.order, id), isNull(itemSaleBill.cancelledAt)));
   const open = order.status !== "dispatched";
+  // Pieces bought without an order and still in the shop, to attach one that was missed.
+  const free = !open ? [] : await db
+    .select({ id: itemStock.id, label: itemStock.label, typeName: itemType.name, netWeight: itemStock.netWeight })
+    .from(itemStock)
+    .innerJoin(itemPurchased, eq(itemStock.item, itemPurchased.id))
+    .leftJoin(itemType, eq(itemStock.itemType, itemType.id))
+    .where(and(isNull(itemPurchased.order), eq(itemStock.metal, order.metal ?? ""), inArray(itemStock.status, ["stock", "on_approval"])))
+    .orderBy(desc(itemStock.createdAt));
 
   return (
     <div className="space-y-6">
@@ -66,7 +74,11 @@ export default async function OrderPage({ params }: { params: Promise<{ id: stri
           {pieces.length === 0 && unlabelled.length === 0 ? (
             <li className="text-fg-2">No piece has arrived yet. When the maker&apos;s bill comes in, pick this order on the piece in <Link href="/purchases/new" className={linkClass}>New Purchase</Link>.</li>
           ) : pieces.map((piece) => (
-            <li key={piece.id}>Arrived: <Link href={`/inventory/${piece.id}`} className={linkClass}>{piece.typeName ?? "Piece"} #{piece.label}</Link> · {grams(piece.netWeight)}</li>
+            <li key={piece.id}>Arrived: <Link href={`/inventory/${piece.id}`} className={linkClass}>{piece.typeName ?? "Piece"} #{piece.label}</Link> · {grams(piece.netWeight)}
+              {open && piece.status !== "sold" && (
+                <div className="mt-1"><ActionForm action={detachPiece.bind(null, id, piece.id)} submitLabel="Not for this order" tone="secondary" /></div>
+              )}
+            </li>
           ))}
           {unlabelled.map((item) => (
             <li key={item.id}>Arrived, waiting to be labelled · {grams(item.netWeight)}. <Link href={`/inventory/label/${item.id}`} className={linkClass}>Add it to stock</Link> before it can be delivered.</li>
@@ -81,6 +93,20 @@ export default async function OrderPage({ params }: { params: Promise<{ id: stri
           </div>
         )}
       </Card>
+
+      {open && free.length > 0 && (
+        <Card title="Piece already in stock" hint="Use this if the piece was bought without picking this order.">
+          <ActionForm action={attachPiece.bind(null, id)} submitLabel="Attach to this order">
+            <SelectField
+              label="Piece"
+              name="stockId"
+              required
+              defaultValue=""
+              options={[{ value: "", label: "Choose a piece" }, ...free.map((piece) => ({ value: piece.id, label: `${piece.typeName ?? "Piece"} #${piece.label} · ${grams(piece.netWeight)}` }))]}
+            />
+          </ActionForm>
+        </Card>
+      )}
 
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
         <Card title="Advances">

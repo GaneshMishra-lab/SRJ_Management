@@ -1,10 +1,10 @@
 "use server";
 
-import { and, eq, ne, sql } from "drizzle-orm";
+import { and, eq, inArray, ne, sql } from "drizzle-orm";
 import { revalidatePath } from "next/cache";
 import { redirect } from "next/navigation";
 import { db } from "@/db";
-import { itemOrder, itemOrderPayment, oldItem } from "@/db/schema/sales";
+import { itemOrder, itemOrderPayment, itemPurchased, itemStock, oldItem } from "@/db/schema/sales";
 import { getCurrentUser, logAudit } from "@/lib/dal";
 import { resolveEntity } from "@/lib/entities";
 import { entryDate, fail, FormState, isUuid, num, text, UserError } from "@/lib/form";
@@ -163,4 +163,72 @@ export async function addOrderOldGold(id: string, _prev: FormState, formData: Fo
   revalidateOrders(id);
   revalidatePath("/old-gold");
   return { success: "Old metal added as advance." };
+}
+
+// The piece made for an order was bought without picking the order, and is already in stock: it is
+// attached to the order here. No money, weight or earlier day changes, so staff may do it.
+export async function attachPiece(id: string, _prev: FormState, formData: FormData): Promise<FormState> {
+  const user = await getCurrentUser();
+  const stockId = text(formData, "stockId");
+  if (!isUuid(id)) return { error: "Order not found." };
+  if (!isUuid(stockId)) return { error: "Choose the piece." };
+
+  try {
+    await db.transaction(async (tx) => {
+      // Locks the order, so it cannot be delivered while the piece is being attached.
+      const [order] = await tx.select().from(itemOrder).where(eq(itemOrder.id, id)).for("update");
+      if (!order || order.status === "dispatched") throw new UserError("This order is already delivered.");
+      const [piece] = await tx.select().from(itemStock).where(eq(itemStock.id, stockId));
+      if (!piece?.item || !["stock", "on_approval"].includes(piece.status ?? "")) throw new UserError("That piece is no longer in stock.");
+      if (piece.metal !== order.metal) throw new UserError(`This order is for ${order.metal?.toLowerCase()}.`);
+      const [purchased] = await tx.select().from(itemPurchased).where(eq(itemPurchased.id, piece.item)).for("update");
+      if (!purchased || purchased.order) throw new UserError("That piece is already for an order.");
+
+      await tx.update(itemPurchased).set({ order: id, updatedAt: new Date() }).where(eq(itemPurchased.id, purchased.id));
+      await tx.update(itemOrder)
+        .set({ status: "at shop", updatedAt: new Date() })
+        .where(and(eq(itemOrder.id, id), inArray(itemOrder.status, ["order taken", "being made"])));
+      await logAudit(tx, user.id, { tableName: "item_purchased", recordId: purchased.id, action: "update", oldValues: { order: null }, newValues: { order: id } });
+    });
+  } catch (error) {
+    return fail(error, "Could not attach the piece.");
+  }
+
+  revalidateOrders(id);
+  revalidatePath("/purchases/[id]", "page");
+  return { success: "Piece attached to the order." };
+}
+
+// Takes a piece off an undelivered order again, when the wrong one was attached.
+export async function detachPiece(id: string, stockId: string): Promise<FormState> {
+  const user = await getCurrentUser();
+  if (!isUuid(id) || !isUuid(stockId)) return { error: "Piece not found." };
+
+  try {
+    await db.transaction(async (tx) => {
+      const [order] = await tx.select().from(itemOrder).where(eq(itemOrder.id, id)).for("update");
+      if (!order || order.status === "dispatched") throw new UserError("This order is already delivered.");
+      const [piece] = await tx.select({ item: itemStock.item }).from(itemStock).where(eq(itemStock.id, stockId));
+      const [purchased] = piece?.item
+        ? await tx.update(itemPurchased).set({ order: null, updatedAt: new Date() })
+          .where(and(eq(itemPurchased.id, piece.item), eq(itemPurchased.order, id))).returning()
+        : [];
+      if (!purchased) throw new UserError("That piece is not on this order.");
+
+      // With no other piece arrived, the order is waiting for the maker again.
+      const [still] = await tx.select({ id: itemPurchased.id }).from(itemPurchased).where(eq(itemPurchased.order, id));
+      if (!still) {
+        await tx.update(itemOrder)
+          .set({ status: "being made", updatedAt: new Date() })
+          .where(and(eq(itemOrder.id, id), eq(itemOrder.status, "at shop")));
+      }
+      await logAudit(tx, user.id, { tableName: "item_purchased", recordId: purchased.id, action: "update", oldValues: { order: id }, newValues: { order: null } });
+    });
+  } catch (error) {
+    return fail(error, "Could not take the piece off the order.");
+  }
+
+  revalidateOrders(id);
+  revalidatePath("/purchases/[id]", "page");
+  return { success: "Piece taken off the order." };
 }
