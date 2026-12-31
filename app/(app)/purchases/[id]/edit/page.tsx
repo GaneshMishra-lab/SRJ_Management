@@ -13,12 +13,12 @@ export default async function EditPurchasePage({ params }: { params: Promise<{ i
   if (!isUuid(id)) notFound();
   const data = await purchaseEditData(id);
   if (!data) notFound();
-  const { bill, suppliers, itemTypes, orders, edit } = data;
+  const { bill, suppliers, itemTypes, orders, returns, edit } = data;
 
   return (
     <div className="space-y-6">
       <PageHeader title="Edit bill" subtitle={`${bill.metal ?? ""} purchase bill of ${dateOnly(bill.date)}`.trim()} back={{ href: `/purchases/${id}`, label: "Bill" }} />
-      <PurchaseForm suppliers={suppliers} itemTypes={itemTypes} orders={orders} edit={edit} />
+      <PurchaseForm suppliers={suppliers} itemTypes={itemTypes} orders={orders} returns={returns} edit={edit} />
     </div>
   );
 }

@@ -21,6 +21,7 @@ type StockItem = {
   date: string | null;
   status: string | null;
   label: number | null;
+  oldLabels?: number[];
   itemTypeId: string | null;
   typeName: string | null;
   metal: string | null;

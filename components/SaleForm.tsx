@@ -864,7 +864,7 @@ export function SaleForm({
         {customerReturnable.length > 0 && (
           <Card
             title="Returned from an earlier bill"
-            hint={`What this customer bought in the last ${returnDays} days. A piece taken back goes into stock under its own label, and the credit is set against this bill. The earlier bill stays as it is.`}
+            hint={`What this customer bought in the last ${returnDays} days. A piece taken back goes into stock under a new label, shown on the bill once saved, and the credit is set against this bill. The earlier bill stays as it is.`}
             flush
           >
             <ul>

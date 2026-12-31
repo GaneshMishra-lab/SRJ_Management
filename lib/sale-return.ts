@@ -22,11 +22,12 @@ import { locationFor, recordCash } from "@/lib/ledger";
 import { looseBalances, lotKey, recordLoose } from "@/lib/loose";
 import { round2 } from "@/lib/pricing";
 import { setPieceWeight, undoReturnWeights } from "@/lib/piece-weight";
+import { relabelPiece, undoReturnLabels } from "@/lib/piece-label";
 import { heldFor, payDuesFromReturn } from "@/lib/sale-payments";
 
 // A customer bringing back a piece (or a loose line) bought on an earlier bill and taking something
-// else on a new one. The earlier bill is left as it was; the piece goes back into stock under its
-// own label, and the credit given for it pays, in this order: what is still due on the earlier
+// else on a new one. The earlier bill is left as it was; the piece goes back into stock under the
+// next label of its type, and the credit given for it pays, in this order: what is still due on the earlier
 // bill, the new bill, anything else the customer owes, and the rest is kept for them (सावकारी) or
 // paid back.
 
@@ -79,7 +80,7 @@ export async function returnableLines(day: string, againstBill?: string) {
       due: sql<number>`coalesce(${itemSaleBill.totalAmt}, 0) - coalesce(${itemSaleBill.paidAmt}, 0)`.mapWith(Number),
       amt: itemSale.amt,
       gst: itemSale.gst,
-      label: itemStock.label,
+      label: sql<number | null>`coalesce(${itemSale.soldLabel}, ${itemStock.label})`.mapWith(Number),
       stockId: itemSale.item,
       weight: sql<number | null>`coalesce(${itemSale.soldWeight}, ${itemSale.tagWeight}, ${itemStock.netWeight}, ${itemSale.weight})`.mapWith(Number),
       pieces: itemSale.pieces,
@@ -179,18 +180,20 @@ export type PreparedReturns = NonNullable<Awaited<ReturnType<typeof prepareRetur
 
 // Writes the returns against bill `billId`, now written: the pieces back into stock, the credit
 // onto the earlier bills' balances, `onBill` of it onto this bill, and `excess` to the customer's
-// other dues and then to सावकारी or paid back. `createdAt` as for the bill's own rows.
+// other dues and then to सावकारी or paid back. `createdAt` as for the bill's own rows. `had`, for
+// a bill being corrected, is what undoReturns gave: a return it already had keeps the label it got
+// then, or its old one if it was made before returns were relabelled.
 export async function takeBack(
   tx: Tx,
   userId: number,
-  args: { ready: PreparedReturns; billId: string; customerId: string; date: string; onBill: number; excess: number; excessTo: ExcessTo; createdAt?: Date },
+  args: { ready: PreparedReturns; billId: string; customerId: string; date: string; onBill: number; excess: number; excessTo: ExcessTo; createdAt?: Date; had?: ReturnedLabels },
 ) {
   const { ready, billId, customerId, date, onBill, excessTo, createdAt } = args;
   const rows = await tx.insert(saleReturn).values(ready.prepared.map((row) => ({
     date, line: row.line.id, fromBill: row.bill.id, againstBill: billId, customer: customerId, amt: row.amt, gst: row.gst, createdAt,
   }))).returning();
 
-  // The pieces back on the shelf under their own labels; loose weight back into its lot.
+  // The pieces back on the shelf, each under a new label; loose weight back into its lot.
   const stockIds = ready.prepared.map((row) => row.line.item).filter((id): id is string => !!id);
   if (stockIds.length > 0) {
     const back = await tx.update(itemStock).set({ status: "stock", updatedAt: new Date() })
@@ -200,6 +203,10 @@ export async function takeBack(
     // Weighed again: the piece is in stock at its weight now (a lost kadi replaced, say).
     for (const row of ready.prepared) {
       if (row.line.item && row.weight != null) await setPieceWeight(tx, userId, { stockId: row.line.item, weight: row.weight, date, againstBill: billId });
+    }
+    for (const row of ready.prepared) {
+      const had = args.had?.get(row.line.id);
+      if (row.line.item && had !== null) await relabelPiece(tx, userId, { stockId: row.line.item, date, againstBill: billId, label: had });
     }
   }
   for (const row of ready.prepared.filter((r) => !r.line.item)) {
@@ -253,6 +260,9 @@ export async function assertNotReturnedFrom(tx: Tx, saleId: string) {
   if (row) throw new UserError(`A piece on this bill was returned on ${dateOnly(row.date)} against a later bill. Edit that bill to take the return off first.`);
 }
 
+// For each line a bill had taken back: the new label its piece got, or null if it kept its own.
+export type ReturnedLabels = Map<string, number | null>;
+
 // Takes back out what bill `saleId` wrote for the pieces returned on it, as if they had not been:
 // the pieces sold again, the credit off the earlier bills, dues, सावकारी and cash. For the owner's
 // correction of the bill (unwriteSale). Fails if a piece has since moved or the credit kept for
@@ -281,7 +291,8 @@ export async function undoReturns(tx: Tx, saleId: string) {
     await tx.delete(lendEntry).where(inArray(lendEntry.id, kept.map((row) => row.id)));
   }
   const refunds = await tx.delete(cashLedger).where(and(eq(cashLedger.sourceTable, "sale_return_refund"), eq(cashLedger.sourceId, saleId))).returning();
-  if (rows.length === 0) return { returns: [], paidElsewhere, loans, repairs, kept, refunds };
+  const labels: ReturnedLabels = new Map();
+  if (rows.length === 0) return { returns: [], labels, paidElsewhere, loans, repairs, kept, refunds };
 
   // The pieces leave the shelf again.
   const lines = await tx.select().from(itemSale).where(inArray(itemSale.id, rows.map((row) => row.line)));
@@ -293,6 +304,8 @@ export async function undoReturns(tx: Tx, saleId: string) {
     if (out.length !== stockIds.length) throw new UserError("A piece returned on this bill has since been sold or moved, so the return cannot be undone.");
   }
   await undoReturnWeights(tx, saleId);
+  const relabelled = await undoReturnLabels(tx, saleId);
+  for (const line of lines) labels.set(line.id, relabelled.find((change) => change.item === line.item)?.newLabel ?? null);
   const looseIds = rows.filter((row) => lines.find((line) => line.id === row.line && !line.item)).map((row) => row.id);
   if (looseIds.length > 0) {
     const moved = await tx.delete(looseStockLedger)
@@ -307,5 +320,5 @@ export async function undoReturns(tx: Tx, saleId: string) {
     }
   }
   await tx.delete(saleReturn).where(eq(saleReturn.againstBill, saleId));
-  return { returns: rows, paidElsewhere, loans, repairs, kept, refunds };
+  return { returns: rows, labels, paidElsewhere, loans, repairs, kept, refunds };
 }

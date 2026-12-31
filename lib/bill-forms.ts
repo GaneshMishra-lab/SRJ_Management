@@ -3,7 +3,7 @@ import { and, asc, eq, inArray, isNull, ne, sql } from "drizzle-orm";
 import { db } from "@/db";
 import { entity } from "@/db/schema/entities";
 import { lend, lendEntry, loan, loanEntry } from "@/db/schema/finance";
-import { bill, billPayment, itemOrder, itemPurchased, itemRepairing, itemSale, itemSaleBill, itemSaleDetails, itemSaleMisc, itemStock, itemType, itemWeightChange, looseStockLedger, oldItem, saleReturn } from "@/db/schema/sales";
+import { bill, billPayment, itemOrder, itemPurchased, itemRepairing, itemSale, itemSaleBill, itemSaleDetails, itemSaleMisc, itemStock, itemType, itemWeightChange, looseStockLedger, oldItem, saleReturn, supplierReturnUse } from "@/db/schema/sales";
 import { billFineStandard, billStandard, tiedToSupplier } from "@/lib/purchase-bill";
 import { convertStandard } from "@/lib/standards";
 import { istDate, istTime, parseDbDate } from "@/lib/format";
@@ -13,8 +13,10 @@ import { balanceOf } from "@/lib/dues";
 import { getCurrentRates } from "@/lib/ledger";
 import { looseBalances, lotKey, type LooseLot } from "@/lib/loose";
 import { miscBalances } from "@/lib/misc-stock";
+import { oldLabelsByPiece } from "@/lib/piece-label";
 import { round2, round3 } from "@/lib/pricing";
 import { RETURN_DAYS, returnableLines } from "@/lib/sale-return";
+import { supplierReturns } from "@/lib/supplier-return";
 import { cashLedger } from "@/db/schema/ledger";
 
 // What the sale and purchase bill forms choose from. Read here once, for the two places each
@@ -27,7 +29,8 @@ export async function saleFormData(day: string, againstBill?: string) {
     .where(inArray(entity.type, CUSTOMER_TYPES))
     .orderBy(asc(entity.name));
 
-  const pieces = await db
+  const oldLabels = await oldLabelsByPiece();
+  const stocked = await db
     .select({
       id: itemStock.id,
       label: itemStock.label,
@@ -43,6 +46,8 @@ export async function saleFormData(day: string, againstBill?: string) {
     .leftJoin(itemType, eq(itemStock.itemType, itemType.id))
     .where(inArray(itemStock.status, ["stock", "on_approval"]))
     .orderBy(asc(itemType.name), asc(itemStock.label));
+
+  const pieces = stocked.map((piece) => ({ ...piece, oldLabels: oldLabels.get(piece.id) }));
 
   // Undelivered orders whose piece has arrived and is available to bill.
   const made = await db
@@ -130,7 +135,10 @@ export async function purchaseFormData() {
     .leftJoin(entity, eq(itemOrder.customer, entity.id))
     .where(inArray(itemOrder.status, ["order taken", "being made"]));
 
-  return { suppliers, itemTypes, orders };
+  // Pieces sent back whose fine or labour has not yet come off a bill.
+  const returns = await supplierReturns(db);
+
+  return { suppliers, itemTypes, orders, returns };
 }
 
 // A purchase bill opened for correction: the form's lists, with the orders this bill's own items
@@ -163,13 +171,18 @@ export async function purchaseEditData(id: string) {
   const later = payments.filter((p) => !p.withBill).map((p) => p.payment);
   const at = parseDbDate(row.date ?? row.createdAt);
   const tied = await tiedToSupplier(db, id);
+  // As if this bill had taken nothing off yet, with which returns it did take.
+  const returns = await supplierReturns(db, { exceptBill: id });
+  const used = await db.select({ id: supplierReturnUse.supplierReturn }).from(supplierReturnUse).where(eq(supplierReturnUse.bill, id));
 
   return {
     bill: row,
     ...lists,
     orders,
+    returns,
     edit: {
       id,
+      usedReturns: used.map((row) => row.id),
       initial: {
         supplierId: row.supplier ?? "",
         metal: row.metal === "Silver" ? "Silver" as const : "Gold" as const,
@@ -249,7 +262,8 @@ export async function saleEditData(id: string) {
     .from(itemStock)
     .leftJoin(itemType, eq(itemStock.itemType, itemType.id))
     .where(inArray(itemStock.id, stockIds));
-  const pieces = [...ownPieces, ...lists.pieces.filter((piece) => !stockIds.includes(piece.id))];
+  const oldLabels = await oldLabelsByPiece();
+  const pieces = [...ownPieces.map((piece) => ({ ...piece, oldLabels: oldLabels.get(piece.id) })), ...lists.pieces.filter((piece) => !stockIds.includes(piece.id))];
 
   // Loose lots with this bill's weight and pieces back in them.
   const looseLines = lines.filter((line) => !line.item && line.itemType);

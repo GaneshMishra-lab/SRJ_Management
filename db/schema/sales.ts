@@ -57,6 +57,10 @@ export const bill = pgTable("bill", {
   // items' making and extra charges); empty for a bill without GST. Owed in rupees, with the labour.
   gstPct: pct("gst_pct"),
   dueDate: date("due_date", { mode: "string" }), // the day the supplier's credit runs out; empty when none was agreed
+  // Taken off this bill for pieces sent back earlier (supplier_return_use): grams of fine, and
+  // rupees of their making and extra charges. fine and labour above are what is left after them.
+  returnFine: grams("return_fine"),
+  returnLabour: rupees("return_labour"),
 });
 
 export const itemType =pgTable("item_type", {
@@ -298,7 +302,11 @@ export const itemApproval = pgTable("item_approval", {
   note: text("note"),
 });
 
-// The original bill is only referenced; returns are settled separately.
+// A piece sent back to its supplier. The original bill is only referenced, never changed. The
+// supplier then owes the shop its fine (pure grams: weight × (melting + wastage) ÷ 100), and its
+// making and extra charges if they agreed to give those back; both come off a later bill
+// (supplier_return_use). Returns recorded before this have no net_weight: they were valued in
+// rupees (amt) and are settled through supplier_return_settlement.
 export const supplierReturn = pgTable("supplier_return", {
   ...auditTimestamps(),
   id: uuid("id").defaultRandom().primaryKey(),
@@ -308,6 +316,29 @@ export const supplierReturn = pgTable("supplier_return", {
   bill: uuid("bill").references(() => bill.id),
   amt: rupees("amt"),
   fine: grams("fine"),
+  netWeight: grams("net_weight"), // the weight the supplier accepted back
+  melting: pct("melting"),
+  wastage: pct("wastage"),
+  labour: rupees("labour"), // making × weight + extra charges, as the supplier billed them
+  labourBack: boolean("labour_back").notNull().default(false), // the supplier gives the labour back
+});
+
+// What of a return has been settled: taken off a bill (bill is set), or settled directly with the
+// supplier, who handed back fine metal (mode metal) or paid for it (cash, online). A bill smaller
+// than the return takes part of it.
+export const supplierReturnUse = pgTable("supplier_return_use", {
+  ...auditTimestamps(),
+  id: uuid("id").defaultRandom().primaryKey(),
+  supplierReturn: uuid("supplier_return").notNull().references(() => supplierReturn.id),
+  bill: uuid("bill").references(() => bill.id),
+  fine: grams("fine").notNull(), // pure grams this clears
+  labour: rupees("labour").notNull(), // rupees of making and extra this clears
+  // The rest is for a direct settlement only.
+  date: timestamp("date", { mode: "string" }),
+  mode: text("mode"), // metal, cash, online
+  amt: rupees("amt"), // money received, for the fine and the labour together
+  metalWeight: grams("metal_weight"), // metal handed back, in the standard below
+  standard: text("standard"),
 });
 
 export const supplierReturnSettlement = pgTable("supplier_return_settlement", {
@@ -380,6 +411,9 @@ export const itemSale =pgTable("item_sale", {
   // The tag's weight when the piece was sold, written only when the piece's weight in stock is
   // changed afterwards (itemWeightChange), so that this bill goes on showing what it was made on.
   tagWeight: grams("tag_weight"),
+  // The label the piece was sold under, written only when it is given another afterwards
+  // (itemLabelChange), so that this bill goes on showing it.
+  soldLabel: integer("sold_label"),
   bill: uuid("bill").references(() => itemSaleBill.id),
   rate: rupees("rate"), // purity rate used: daily rate × melting ÷ 100
   makingPct: pct("making_pct"), // wastage included
@@ -444,6 +478,17 @@ export const itemWeightChange = pgTable("item_weight_change", {
   newGross: grams("new_gross").notNull(),
   newNet: grams("new_net").notNull(),
   reason: text("reason"),
+});
+
+// A piece a customer brought back (on against_bill) went into stock under a new label.
+export const itemLabelChange = pgTable("item_label_change", {
+  ...auditTimestamps(),
+  id: uuid("id").defaultRandom().primaryKey(),
+  date: timestamp("date", { mode: "string" }).notNull(),
+  item: uuid("item").notNull().references(() => itemStock.id),
+  againstBill: uuid("against_bill").notNull().references(() => itemSaleBill.id),
+  oldLabel: integer("old_label").notNull(),
+  newLabel: integer("new_label").notNull(),
 });
 
 export const itemRepairing = pgTable("item_repairing", {

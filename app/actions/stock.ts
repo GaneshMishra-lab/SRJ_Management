@@ -17,15 +17,18 @@ import {
   looseStockLedger,
   supplierReturn,
   supplierReturnSettlement,
+  supplierReturnUse,
 } from "@/db/schema/sales";
+import { metalLedger } from "@/db/schema/ledger";
 import { getCurrentUser, logAudit } from "@/lib/dal";
 import { huidOf, nextLabel } from "@/lib/entities";
 import { entryDate, fail, FormState, isUuid, num, text, UserError } from "@/lib/form";
-import { isCashMode, locationFor, recordCash } from "@/lib/ledger";
+import { eraseCash, isCashMode, locationFor, recordCash } from "@/lib/ledger";
+import { FINE_LEEWAY, MILLIGRAM, PAISA } from "@/lib/purchase-calc";
 import { closeEmptyLot, looseBalances, looseOfPurchase, lotKey, lotTerms, recordLoose } from "@/lib/loose";
 import { round2, round3 } from "@/lib/pricing";
 import { setPieceWeight } from "@/lib/piece-weight";
-import { inr } from "@/lib/format";
+import { grams, inr } from "@/lib/format";
 import { lockBill, refreshBill } from "@/lib/purchase-bill";
 import { checkPiecesInStockOn, lesserLot, notBefore, shopDay } from "@/lib/stock-dates";
 
@@ -454,16 +457,22 @@ export async function returnFromApproval(stockId: string, _prev: FormState, form
   return { success: "Piece is back in stock." };
 }
 
-// The original bill is left untouched; the return is settled separately.
+// A piece sent back to its supplier, as when it is found defective. The original bill is left
+// untouched: the supplier now owes the shop the piece's fine, weight × (melting + wastage) ÷ 100 in
+// pure grams, and its making and extra charges if they agreed to give those back. Both are taken
+// off a later bill of theirs (createPurchase). A piece that was in the shop before the books were
+// opened has no purchase bill: who takes it back, at what melting and wastage, and any charges they
+// give back are then entered on the form.
 export async function returnToSupplier(stockId: string, _prev: FormState, formData: FormData): Promise<FormState> {
   const user = await getCurrentUser();
-  const amt = round2(num(formData, "amt"));
-  const fine = round3(num(formData, "fine"));
+  const weight = round3(num(formData, "weight"));
+  const labourBack = formData.get("labourBack") === "on";
 
   if (!isUuid(stockId)) return { error: "Piece not found." };
-  if (amt <= 0) return { error: "Enter the value the supplier is taking it back at." };
-  if (fine < 0) return { error: "Fine weight cannot be negative." };
+  if (weight <= 0) return { error: "Enter the weight the supplier is taking back." };
 
+  let supplierId: string | undefined;
+  let fine = 0;
   try {
     const date = entryDate(formData);
     await db.transaction(async (tx) => {
@@ -472,19 +481,49 @@ export async function returnToSupplier(stockId: string, _prev: FormState, formDa
       if (!piece.item) throw new UserError("Only pieces bought from a supplier can be returned to one.");
 
       const [purchase] = await tx
-        .select({ billId: bill.id, supplier: bill.supplier })
+        .select({ billId: bill.id, supplier: bill.supplier, line: itemPurchased })
         .from(itemPurchased)
-        .innerJoin(bill, eq(itemPurchased.bill, bill.id))
+        .leftJoin(bill, eq(itemPurchased.bill, bill.id))
         .where(eq(itemPurchased.id, piece.item));
-      if (!purchase?.supplier) throw new UserError("The purchase bill for this piece has no supplier.");
+      if (!purchase) throw new UserError("This piece has no purchase record.");
+      const { line } = purchase;
+      const opening = !line.bill;
+      if (opening) {
+        const chosen = text(formData, "supplier");
+        const [found] = isUuid(chosen)
+          ? await tx.select({ id: entity.id }).from(entity).where(and(eq(entity.id, chosen), eq(entity.type, "supplier")))
+          : [];
+        if (!found) throw new UserError("Choose the supplier who is taking the piece back.");
+        supplierId = found.id;
+      } else {
+        if (!purchase.supplier) throw new UserError("The purchase bill for this piece has no supplier.");
+        supplierId = purchase.supplier;
+      }
+
+      // A guard against a mistyped weight.
+      const most = Math.max(line.grossWeight ?? 0, piece.grossWeight ?? 0);
+      if (weight > most + 0.0005) throw new UserError(`The piece weighed at most ${grams(most)}.`);
+      const melting = opening ? round3(num(formData, "melting")) : line.melting ?? 0;
+      const wastage = opening ? round3(num(formData, "wastage")) : line.wastage ?? 0;
+      const making = opening ? round2(num(formData, "making")) : line.making ?? 0;
+      const extra = opening ? round2(num(formData, "extraCharges")) : line.extraCharges ?? 0;
+      if (opening && (melting <= 0 || melting > 100 || wastage < 0 || melting + wastage > 100)) {
+        throw new UserError("Enter the melting and wastage the supplier is taking it back at.");
+      }
+      if (making < 0 || extra < 0) throw new UserError("Making and extra charges cannot be below zero.");
+      const labour = round2(making * weight + extra);
+      fine = round3((weight * (melting + wastage)) / 100);
+      if (fine <= 0) throw new UserError("There is no melting for this piece, so its fine cannot be worked out.");
 
       const [row] = await tx.insert(supplierReturn).values({
         date,
-        supplier: purchase.supplier,
+        supplier: supplierId,
         item: stockId,
         bill: purchase.billId,
-        amt,
-        fine,
+        fine, netWeight: weight, melting, wastage,
+        labour,
+        // Charges typed for a piece with no bill are ones the supplier is giving back.
+        labourBack: opening ? labour > 0 : labourBack,
       }).returning();
       await logAudit(tx, user.id, { tableName: "supplier_return", recordId: row.id, action: "insert", newValues: row });
     });
@@ -493,7 +532,188 @@ export async function returnToSupplier(stockId: string, _prev: FormState, formDa
   }
 
   revalidateStock(stockId);
-  return { success: "Piece returned to supplier." };
+  revalidatePath("/purchases/new");
+  if (supplierId) revalidatePath(`/parties/${supplierId}`);
+  return { success: `Piece returned. ${grams(fine)} fine will come off the supplier's next bill.` };
+}
+
+// A return counted in grams, locked, with what the supplier still owes for it. Settled directly,
+// without waiting for their next bill.
+async function lockGramReturn(tx: Tx, returnId: string) {
+  const [ret] = await tx.select().from(supplierReturn).where(eq(supplierReturn.id, returnId)).for("update");
+  if (!ret || ret.netWeight == null) throw new UserError("Return not found.");
+  const [used] = await tx
+    .select({
+      fine: sql<number>`coalesce(sum(${supplierReturnUse.fine}), 0)`.mapWith(Number),
+      labour: sql<number>`coalesce(sum(${supplierReturnUse.labour}), 0)`.mapWith(Number),
+    })
+    .from(supplierReturnUse)
+    .where(eq(supplierReturnUse.supplierReturn, returnId));
+  const [piece] = await tx.select({ metal: itemStock.metal }).from(itemStock).where(eq(itemStock.id, ret.item));
+  return {
+    ret,
+    metal: piece?.metal ?? "Gold",
+    fineLeft: round3((ret.fine ?? 0) - used.fine),
+    labourLeft: Math.max(0, round2((ret.labour ?? 0) - used.labour)),
+  };
+}
+
+// Money for making and extra shows the supplier agreed to give them back.
+async function labourAgreed(tx: Tx, returnId: string) {
+  await tx.update(supplierReturn).set({ labourBack: true, updatedAt: new Date() }).where(eq(supplierReturn.id, returnId));
+}
+
+// The supplier hands fine metal back for a returned piece: it goes into the metal stock. Making and
+// extra charges, if they give those too, come as money with it.
+export async function settleReturnInMetal(returnId: string, _prev: FormState, formData: FormData): Promise<FormState> {
+  const user = await getCurrentUser();
+  const weight = round3(num(formData, "weight"));
+  const given = text(formData, "standard");
+  const labour = round2(num(formData, "labour"));
+  const mode = text(formData, "mode");
+  if (!isUuid(returnId)) return { error: "Return not found." };
+  if (weight <= 0) return { error: "Enter the weight of metal handed back." };
+  if (!isBullionStandard(given)) return { error: "Choose the standard of the metal received." };
+  if (labour < 0) return { error: "Making and extra cannot be below zero." };
+  if (labour > 0 && !isCashMode(mode)) return { error: "Choose how the making and extra were paid." };
+
+  let stockId: string | undefined;
+  try {
+    const date = entryDate(formData);
+    await db.transaction(async (tx) => {
+      const { ret, metal, fineLeft, labourLeft } = await lockGramReturn(tx, returnId);
+      stockId = ret.item;
+      const pure = round3(convertStandard(weight, given, "100"));
+      if (fineLeft <= MILLIGRAM) throw new UserError("No fine is left to come on this return.");
+      // A bar cannot be cut to the milligram; anything more than that is not this return's.
+      if (pure > fineLeft + FINE_LEEWAY) throw new UserError(`Only ${grams(fineLeft)} of fine is owed; ${grams(weight)} of ${given} is ${grams(pure)}.`);
+      if (labour > labourLeft + PAISA) throw new UserError(`Only ${inr(labourLeft)} of making and extra is left on this return.`);
+
+      const [row] = await tx.insert(supplierReturnUse).values({
+        supplierReturn: returnId, date, mode: "metal", fine: Math.min(pure, fineLeft), labour,
+        amt: labour || null, metalWeight: weight, standard: given,
+      }).returning();
+      await recordMetal(tx, {
+        metal, standard: given, direction: "in", weight,
+        sourceTable: "supplier_return_use", sourceId: row.id, desc: "Fine received for a returned piece", date,
+      });
+      if (labour > 0) {
+        await labourAgreed(tx, returnId);
+        await recordCash(tx, {
+          direction: "in", amt: labour, location: locationFor(mode as "cash" | "online"),
+          sourceTable: "supplier_return_use", sourceId: row.id, desc: "Supplier settled a returned piece", date,
+        });
+      }
+      await logAudit(tx, user.id, { tableName: "supplier_return_use", recordId: row.id, action: "insert", newValues: row });
+    });
+  } catch (error) {
+    return fail(error, "Could not record the settlement.");
+  }
+
+  revalidateReturn(stockId);
+  return { success: "Fine received into stock." };
+}
+
+// The supplier pays money for a returned piece: for some or all of its fine, its making and extra
+// charges, or both.
+export async function settleReturnInMoney(returnId: string, _prev: FormState, formData: FormData): Promise<FormState> {
+  const user = await getCurrentUser();
+  const fine = round3(num(formData, "fine"));
+  const forFine = round2(num(formData, "amt"));
+  const labour = round2(num(formData, "labour"));
+  const mode = text(formData, "mode");
+  if (!isUuid(returnId)) return { error: "Return not found." };
+  if (fine < 0 || forFine < 0 || labour < 0) return { error: "Nothing here can be below zero." };
+  if ((fine > 0) !== (forFine > 0)) return { error: "Enter both the fine being paid for and the money for it, or neither." };
+  if (fine <= 0 && labour <= 0) return { error: "Enter what the supplier paid for." };
+  if (!isCashMode(mode)) return { error: "Choose how the supplier paid." };
+
+  let stockId: string | undefined;
+  try {
+    const date = entryDate(formData);
+    await db.transaction(async (tx) => {
+      const { ret, fineLeft, labourLeft } = await lockGramReturn(tx, returnId);
+      stockId = ret.item;
+      if (fine > fineLeft + MILLIGRAM) throw new UserError(`Only ${grams(fineLeft)} of fine is left on this return.`);
+      if (labour > labourLeft + PAISA) throw new UserError(`Only ${inr(labourLeft)} of making and extra is left on this return.`);
+
+      const total = round2(forFine + labour);
+      const [row] = await tx.insert(supplierReturnUse).values({ supplierReturn: returnId, date, mode, fine, labour, amt: total }).returning();
+      if (labour > 0) await labourAgreed(tx, returnId);
+      await recordCash(tx, {
+        direction: "in", amt: total, location: locationFor(mode),
+        sourceTable: "supplier_return_use", sourceId: row.id, desc: "Supplier settled a returned piece", date,
+      });
+      await logAudit(tx, user.id, { tableName: "supplier_return_use", recordId: row.id, action: "insert", newValues: row });
+    });
+  } catch (error) {
+    return fail(error, "Could not record the settlement.");
+  }
+
+  revalidateReturn(stockId);
+  return { success: "Money recorded." };
+}
+
+// A direct settlement entered by mistake: its cash and metal entries go with it. Owner only, as it
+// can change an earlier day's books. What came off a bill is undone by correcting that bill.
+export async function removeReturnSettlement(useId: string): Promise<FormState> {
+  const user = await getCurrentUser();
+  if (user.role !== "owner") return { error: "Only the owner can remove a settlement." };
+  if (!isUuid(useId)) return { error: "Settlement not found." };
+
+  let stockId: string | undefined;
+  try {
+    await db.transaction(async (tx) => {
+      const [row] = await tx.select().from(supplierReturnUse).where(eq(supplierReturnUse.id, useId)).for("update");
+      if (!row || row.bill) throw new UserError("Settlement not found.");
+      const [ret] = await tx.select({ item: supplierReturn.item }).from(supplierReturn).where(eq(supplierReturn.id, row.supplierReturn));
+      stockId = ret?.item;
+      await eraseCash(tx, "supplier_return_use", useId);
+      await tx.delete(metalLedger).where(and(eq(metalLedger.sourceTable, "supplier_return_use"), eq(metalLedger.sourceId, useId)));
+      await tx.delete(supplierReturnUse).where(eq(supplierReturnUse.id, useId));
+      await logAudit(tx, user.id, { tableName: "supplier_return_use", recordId: useId, action: "delete", oldValues: row });
+    });
+  } catch (error) {
+    return fail(error, "Could not remove the settlement.");
+  }
+
+  revalidateReturn(stockId);
+  return { success: "Settlement removed." };
+}
+
+// A return recorded by mistake: the piece goes back into stock under its label. Owner only, and only
+// while nothing has been settled against it.
+export async function undoSupplierReturn(returnId: string, _prev: FormState, formData: FormData): Promise<FormState> {
+  const user = await getCurrentUser();
+  if (user.role !== "owner") return { error: "Only the owner can undo a return." };
+  if (!isUuid(returnId)) return { error: "Return not found." };
+  const reason = text(formData, "reason");
+  if (!reason) return { error: "Write why the return is being undone." };
+
+  let stockId: string | undefined;
+  try {
+    await db.transaction(async (tx) => {
+      const [ret] = await tx.select().from(supplierReturn).where(eq(supplierReturn.id, returnId)).for("update");
+      if (!ret) throw new UserError("Return not found.");
+      stockId = ret.item;
+      const uses = await tx.select({ bill: supplierReturnUse.bill }).from(supplierReturnUse).where(eq(supplierReturnUse.supplierReturn, returnId));
+      if (uses.some((use) => use.bill)) throw new UserError("This return has been taken off a purchase bill. Edit that bill and untick it first.");
+      const settled = await tx.select({ id: supplierReturnSettlement.id }).from(supplierReturnSettlement).where(eq(supplierReturnSettlement.supplierReturn, returnId));
+      if (uses.length || settled.length) throw new UserError("Something has been settled against this return, so it cannot be undone until that is removed.");
+
+      await moveStock(tx, ret.item, "returned_to_supplier", "stock");
+      await tx.delete(supplierReturn).where(eq(supplierReturn.id, returnId));
+      await logAudit(tx, user.id, { tableName: "supplier_return", recordId: returnId, action: "delete", oldValues: ret, newValues: { undone: reason } });
+    });
+  } catch (error) {
+    return fail(error, "Could not undo the return.");
+  }
+
+  revalidateReturn(stockId);
+  revalidatePath("/inventory");
+  revalidatePath("/purchases/new");
+  revalidatePath("/parties/[id]", "page");
+  return { success: "Return undone. The piece is back in stock." };
 }
 
 export async function settleSupplierReturn(returnId: string, _prev: FormState, formData: FormData): Promise<FormState> {
@@ -600,6 +820,8 @@ function revalidateReturn(stockId?: string) {
   if (stockId) revalidatePath(`/inventory/${stockId}`);
   revalidatePath("/purchases");
   revalidatePath("/metal");
+  revalidatePath("/ledgers");
+  revalidatePath("/daybook");
   revalidatePath("/dashboard");
 }
 

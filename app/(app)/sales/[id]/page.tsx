@@ -6,7 +6,7 @@ import { db } from "@/db";
 import { entity, miscItem } from "@/db/schema/entities";
 import { lendEntry, loanEntry } from "@/db/schema/finance";
 import { cashLedger } from "@/db/schema/ledger";
-import { itemRepairingPayment, itemSale, itemSaleBill, itemSaleDetails, itemSaleMisc, itemStock, itemType, itemWeightChange, saleReturn } from "@/db/schema/sales";
+import { itemLabelChange, itemRepairingPayment, itemSale, itemSaleBill, itemSaleDetails, itemSaleMisc, itemStock, itemType, itemWeightChange, saleReturn } from "@/db/schema/sales";
 import { addSalePayment, cancelSale, discountSaleDue } from "@/app/actions/sales";
 import { ActionForm } from "@/components/ActionForm";
 import { RowLink } from "@/components/controls";
@@ -41,7 +41,7 @@ export default async function SaleBillPage({ params }: { params: Promise<{ id: s
       gst: itemSale.gst,
       amt: itemSale.amt,
       stockId: itemStock.id,
-      label: itemStock.label,
+      label: sql<number | null>`coalesce(${itemSale.soldLabel}, ${itemStock.label})`.mapWith(Number),
       // A loose line has no stock piece and carries its own weight and melting.
       netWeight: sql<number | null>`coalesce(${itemSale.soldWeight}, ${itemSale.tagWeight}, ${itemStock.netWeight}, ${itemSale.weight})`.mapWith(Number),
       melting: sql<number | null>`coalesce(${itemStock.melting}, ${itemSale.melting})`.mapWith(Number),
@@ -78,7 +78,8 @@ export default async function SaleBillPage({ params }: { params: Promise<{ id: s
     .select({
       ret: saleReturn,
       fromDate: itemSaleBill.date,
-      label: itemStock.label,
+      label: sql<number | null>`coalesce(${itemSale.soldLabel}, ${itemStock.label})`.mapWith(Number),
+      newLabel: itemLabelChange.newLabel, // what it was tagged as when it came back
       stockId: itemStock.id,
       typeName: itemType.name,
       pieces: itemSale.pieces,
@@ -91,6 +92,7 @@ export default async function SaleBillPage({ params }: { params: Promise<{ id: s
     .leftJoin(itemStock, eq(itemSale.item, itemStock.id))
     .leftJoin(itemType, sql`${itemType.id} = coalesce(${itemStock.itemType}, ${itemSale.itemType})`)
     .leftJoin(itemWeightChange, and(eq(itemWeightChange.item, itemSale.item), eq(itemWeightChange.againstBill, saleReturn.againstBill)))
+    .leftJoin(itemLabelChange, and(eq(itemLabelChange.item, itemSale.item), eq(itemLabelChange.againstBill, saleReturn.againstBill)))
     .where(eq(saleReturn.againstBill, id))
     .orderBy(asc(saleReturn.createdAt));
   // Where the credit for them went, besides this bill.
@@ -223,7 +225,7 @@ export default async function SaleBillPage({ params }: { params: Promise<{ id: s
       {tookBack.length > 0 && (
         <Card
           title="Credit note: pieces returned"
-          hint="Pieces the customer brought back from earlier bills, back in stock under their own labels. The GST on them is reversed."
+          hint="Pieces the customer brought back from earlier bills, back in stock. Tag each with its new label, shown beside the old one. The GST on them is reversed."
           flush
         >
           <div className="overflow-x-auto">
@@ -245,6 +247,7 @@ export default async function SaleBillPage({ params }: { params: Promise<{ id: s
                       <Link href={row.stockId ? `/inventory/${row.stockId}` : `/sales/${row.ret.fromBill}`} className="font-medium text-fg">
                         {row.stockId ? `${row.typeName ?? "Piece"} #${row.label ?? "-"}` : `${row.typeName ?? "Loose metal"}${row.pieces ? ` · ${row.pieces} pcs` : ""}`}
                       </Link>
+                      {row.newLabel != null && <span className="block text-[13px] text-fg-3">now #{row.newLabel}</span>}
                     </td>
                     <td className={tdClass}><Link href={`/sales/${row.ret.fromBill}`} className={linkClass}>Bill of {dateOnly(row.fromDate)}</Link></td>
                     <td className={`${tdClass} text-right tabular-nums`}>

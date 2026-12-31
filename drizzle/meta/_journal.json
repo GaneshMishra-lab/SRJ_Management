@@ -190,6 +190,27 @@
       "when": 1798113637559,
       "tag": "0026_return_weight",
       "breakpoints": true
+    },
+    {
+      "idx": 27,
+      "version": "7",
+      "when": 1798698223855,
+      "tag": "0027_supplier_return_fine",
+      "breakpoints": true
+    },
+    {
+      "idx": 28,
+      "version": "7",
+      "when": 1798699699487,
+      "tag": "0028_return_direct_settlement",
+      "breakpoints": true
+    },
+    {
+      "idx": 29,
+      "version": "7",
+      "when": 1798701494763,
+      "tag": "0029_return_relabel",
+      "breakpoints": true
     }
   ]
 }

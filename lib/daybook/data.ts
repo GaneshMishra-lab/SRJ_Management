@@ -7,7 +7,7 @@ import { bc, bcPayment, lend, lendEntry, loan, loanEntry } from "@/db/schema/fin
 import { cashLedger, expense, miscTrade, miscTradePayment } from "@/db/schema/ledger";
 import {
   bill, billPayment, fineTrade, goldLoan, goldLoanPayment, itemOrder, itemOrderPayment, itemRepairing, itemRepairingPayment,
-  itemSale, itemSaleBill, itemSaleDetails, itemSaleMisc, itemStock, itemType, langdiLedger, oldItem, oldItemPayment, saleReturn, supplierReturn, supplierReturnSettlement,
+  itemSale, itemSaleBill, itemSaleDetails, itemSaleMisc, itemStock, itemType, langdiLedger, oldItem, oldItemPayment, saleReturn, supplierReturn, supplierReturnSettlement, supplierReturnUse,
 } from "@/db/schema/sales";
 import { istDate, istDayRange, parseDbDate } from "@/lib/format";
 import { cashBalances } from "@/lib/ledger";
@@ -112,7 +112,7 @@ async function getSales(start: string, end: string) {
     db
       .select({
         id: itemSale.id, bill: itemSale.bill, amt: itemSale.amt, looseWeight: itemSale.weight,
-        netWeight: sql<number | null>`coalesce(${itemSale.soldWeight}, ${itemSale.tagWeight}, ${itemStock.netWeight})`.mapWith(Number), label: itemStock.label, stockMetal: itemStock.metal, name: itemType.name, typeMetal: itemType.metal,
+        netWeight: sql<number | null>`coalesce(${itemSale.soldWeight}, ${itemSale.tagWeight}, ${itemStock.netWeight})`.mapWith(Number), label: sql<number | null>`coalesce(${itemSale.soldLabel}, ${itemStock.label})`.mapWith(Number), stockMetal: itemStock.metal, name: itemType.name, typeMetal: itemType.metal,
       })
       .from(itemSale)
       .leftJoin(itemStock, eq(itemSale.item, itemStock.id))
@@ -133,7 +133,7 @@ async function getSales(start: string, end: string) {
     db
       .select({
         id: saleReturn.id, bill: saleReturn.againstBill, fromBill: saleReturn.fromBill, amt: saleReturn.amt,
-        looseWeight: itemSale.weight, netWeight: sql<number | null>`coalesce(${itemSale.soldWeight}, ${itemSale.tagWeight}, ${itemStock.netWeight})`.mapWith(Number), label: itemStock.label, stockMetal: itemStock.metal, name: itemType.name, typeMetal: itemType.metal,
+        looseWeight: itemSale.weight, netWeight: sql<number | null>`coalesce(${itemSale.soldWeight}, ${itemSale.tagWeight}, ${itemStock.netWeight})`.mapWith(Number), label: sql<number | null>`coalesce(${itemSale.soldLabel}, ${itemStock.label})`.mapWith(Number), stockMetal: itemStock.metal, name: itemType.name, typeMetal: itemType.metal,
       })
       .from(saleReturn)
       .innerJoin(itemSale, eq(saleReturn.line, itemSale.id))
@@ -254,6 +254,16 @@ const lookups: Record<string, (ids: string[], day: string) => Promise<Found>> = 
       .leftJoin(itemStock, eq(supplierReturn.item, itemStock.id))
       .leftJoin(entity, eq(supplierReturn.supplier, entity.id))
       .where(inArray(supplierReturnSettlement.id, ids));
+    return found(rows, (row) => ({ kind: `supplier_return.${metalOf(row.metal)}`, party: row.party, href: `/inventory/${row.piece}` }));
+  },
+  supplier_return_use: async (ids) => {
+    const rows = await db
+      .select({ id: supplierReturnUse.id, piece: supplierReturn.item, metal: itemStock.metal, party: entity.name })
+      .from(supplierReturnUse)
+      .innerJoin(supplierReturn, eq(supplierReturnUse.supplierReturn, supplierReturn.id))
+      .leftJoin(itemStock, eq(supplierReturn.item, itemStock.id))
+      .leftJoin(entity, eq(supplierReturn.supplier, entity.id))
+      .where(inArray(supplierReturnUse.id, ids));
     return found(rows, (row) => ({ kind: `supplier_return.${metalOf(row.metal)}`, party: row.party, href: `/inventory/${row.piece}` }));
   },
   old_item_payment: async (ids, day) => {

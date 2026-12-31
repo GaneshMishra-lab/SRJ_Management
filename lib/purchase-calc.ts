@@ -72,14 +72,37 @@ export type BillOptions = {
   billLabour?: number; // rupees on the whole bill, after GST
   gstPct?: number | null; // null or 0 for a bill without GST
   finePure?: boolean;
+  returns?: ReturnCredit[]; // pieces sent back earlier that are taken off this bill, oldest first
 };
+
+// What is still to come to the shop for one returned piece.
+export type ReturnCredit = { id: string; fine: number; labour: number };
+
+// Takes returns off a bill in the order given: as much fine as the bill has, and as much labour as
+// its items' making and extra charges come to. What does not fit stays for a later bill.
+export function takeReturns(returns: ReturnCredit[], fine: number, labour: number) {
+  let fineRoom = Math.max(0, fine);
+  let labourRoom = Math.max(0, labour);
+  const uses = returns.map((ret) => {
+    const use = { id: ret.id, fine: round3(Math.min(ret.fine, fineRoom)), labour: round2(Math.min(ret.labour, labourRoom)) };
+    fineRoom = round3(fineRoom - use.fine);
+    labourRoom = round2(labourRoom - use.labour);
+    return use;
+  }).filter((use) => use.fine > MILLIGRAM || use.labour > PAISA);
+  return {
+    uses,
+    fine: round3(uses.reduce((sum, use) => sum + use.fine, 0)),
+    labour: round2(uses.reduce((sum, use) => sum + use.labour, 0)),
+  };
+}
 
 // The bill from its items. Items of the same type, melting and wastage are one lot: their net
 // weights are added and the lot's fine is worked out and rounded to the milligram once, as the
 // supplier does (sum of net × (melting + wastage) %). Each line's own fine is only shown.
 // Two adjustments bring it in line with the supplier's paper bill: `adjustment` in rupees and
 // `fineAdjustment` in grams. `itemsFine` is the fine of the items alone, `labour` their making
-// and extra charges.
+// and extra charges. `fine` and `labour` are what the bill owes: the returned pieces
+// (`returnFine`, `returnLabour`) are already off, so GST is on what is left.
 export function billFigures(lines: BillLine[], o: BillOptions) {
   const finePure = o.finePure ?? true;
   const each = lines.map((line) => lineFigures(line, o.standard, o.rate, finePure));
@@ -99,11 +122,14 @@ export function billFigures(lines: BillLine[], o: BillOptions) {
     fine: round3((group.netWeight * (group.melting + group.wastage)) / STANDARD_PURITY[fineStandard(o.standard, finePure)]),
   }));
   const itemsFine = round3(lots.reduce((sum, lot) => sum + lot.fine, 0));
-  const fine = round3(itemsFine + (o.fineAdjustment || 0));
-  const labour = round2(each.reduce((sum, line) => sum + line.labour, 0));
+  const billed = round3(itemsFine + (o.fineAdjustment || 0));
+  const itemsLabour = round2(each.reduce((sum, line) => sum + line.labour, 0));
+  const back = takeReturns(o.returns ?? [], billed, itemsLabour);
+  const fine = round3(billed - back.fine);
+  const labour = round2(itemsLabour - back.labour);
   const price = finePrice(o.rate, o.standard, finePure);
   const { gst, charges } = rupeeCharges({ fine, price, making: labour, billLabour: o.billLabour, gstPct: o.gstPct, adjustment: o.adjustment });
-  return { lines: each, lots, itemsFine, fine, labour, gst, charges, billAmt: round2(charges + fine * price) };
+  return { lines: each, lots, itemsFine, fine, labour, uses: back.uses, returnFine: back.fine, returnLabour: back.labour, gst, charges, billAmt: round2(charges + fine * price) };
 }
 
 export type BillState = {

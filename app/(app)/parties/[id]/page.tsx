@@ -12,6 +12,7 @@ import { takeBackFineHeld } from "@/app/actions/purchases";
 import { updateBillDetails } from "@/app/actions/parties";
 import { billPosition, dueText } from "@/lib/purchase-calc";
 import { fineHeld } from "@/lib/purchase-bill";
+import { supplierReturns } from "@/lib/supplier-return";
 import { getCurrentUser } from "@/lib/dal";
 import { isUuid } from "@/lib/form";
 import { dateOnly, grams, inr } from "@/lib/format";
@@ -81,6 +82,7 @@ export default async function PartyPage({ params }: { params: Promise<{ id: stri
   ]);
 
   const held = await fineHeld(db, id);
+  const fineToCome = new Map((await supplierReturns(db, { supplier: id })).map((ret) => [ret.id, ret.fineLeft]));
   const totals = balance ? partyTotals(balance) : { owesShop: 0, shopOwes: 0 };
   const loanAccount = loanAccounts[0] && { id: loanAccounts[0].id, balance: accountBalance(loanAccounts) };
   const lendAccount = lendAccounts[0] && { id: lendAccounts[0].id, balance: accountBalance(lendAccounts) };
@@ -263,14 +265,17 @@ export default async function PartyPage({ params }: { params: Promise<{ id: stri
   if (returns.length) sections.push({
     key: "returns",
     title: "Returned to supplier",
+    hint: "Fine still to come is taken off their next purchase bill of that metal.",
     table: <DataTable
-      head={["Date", "Fine", "Amount"]}
-      right={[1, 2]}
+      head={["Date", "Fine", "Still to come", "Amount"]}
+      right={[1, 2, 3]}
       empty=""
       rows={returns.map((ret) => [
         <Link key="d" href={`/inventory/${ret.item}`}>{dateOnly(ret.date)}</Link>,
         grams(ret.fine),
-        inr(ret.amt),
+        fineToCome.has(ret.id) ? grams(fineToCome.get(ret.id)) : "-",
+        // Only the older returns were valued in rupees.
+        ret.amt == null ? "-" : inr(ret.amt),
       ])}
     />,
   });

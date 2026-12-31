@@ -3,7 +3,7 @@ import { notFound } from "next/navigation";
 import { and, asc, eq, inArray } from "drizzle-orm";
 import { db } from "@/db";
 import { entity } from "@/db/schema/entities";
-import { bill, billPayment, itemPurchased, itemStock, itemType, looseStockLedger, supplierFineEntry } from "@/db/schema/sales";
+import { bill, billPayment, itemPurchased, itemStock, itemType, looseStockLedger, supplierFineEntry, supplierReturn, supplierReturnUse } from "@/db/schema/sales";
 import { looseFromPurchase } from "@/lib/loose";
 import { addBillFinePayment, addBillLangdiPayment, addBillPayment, payBillFromFineHeld, payBillFromLoan, setBillDueDate } from "@/app/actions/purchases";
 import { RowLink } from "@/components/controls";
@@ -81,6 +81,14 @@ export default async function PurchaseBillPage({ params }: { params: Promise<{ i
     : [];
   const beyondOf = new Map(beyond.map((row) => [row.payment, row.weight]));
 
+  const taken = await db
+    .select({ id: supplierReturnUse.id, fine: supplierReturnUse.fine, labour: supplierReturnUse.labour, piece: supplierReturn.item, label: itemStock.label, typeName: itemType.name })
+    .from(supplierReturnUse)
+    .innerJoin(supplierReturn, eq(supplierReturnUse.supplierReturn, supplierReturn.id))
+    .innerJoin(itemStock, eq(supplierReturn.item, itemStock.id))
+    .leftJoin(itemType, eq(itemStock.itemType, itemType.id))
+    .where(eq(supplierReturnUse.bill, id));
+
   const b = purchase.bill;
   const at = billPosition(b);
   const standard = billStandard(b);
@@ -126,6 +134,8 @@ export default async function PurchaseBillPage({ params }: { params: Promise<{ i
           name: b.finePure ? "Fine owed" : `Fine owed (in ${standard})`,
           value: grams(at.fine),
           note: [
+            b.returnFine ? `after ${grams(b.returnFine)} off for returned pieces` : null,
+            b.returnLabour ? `${inr(b.returnLabour)} of their charges off` : null,
             b.fineAdjustment ? `${b.fineAdjustment < 0 ? "less" : "plus"} ${grams(Math.abs(b.fineAdjustment))} adjustment` : null,
             `${inr(at.making)} making and extra charges`,
             at.gstPct ? `${inr(at.gst)} GST ${at.gstPct}%${at.rate ? "" : " on making so far"}` : null,
@@ -206,6 +216,19 @@ export default async function PurchaseBillPage({ params }: { params: Promise<{ i
           </table>
         </div>
       </Card>
+
+      {taken.length > 0 && (
+        <Card title="Returned pieces taken off" hint="Sent back to the supplier earlier; already off what this bill owes.">
+          <ul className="space-y-1 text-sm text-fg-2">
+            {taken.map((row) => (
+              <li key={row.id}>
+                <Link href={`/inventory/${row.piece}`} className={linkClass}>{row.typeName ?? "Piece"} #{row.label ?? "-"}</Link>
+                {" "}· {grams(row.fine)} fine{row.labour > 0 ? ` · ${inr(row.labour)} making and extra` : ""}
+              </li>
+            ))}
+          </ul>
+        </Card>
+      )}
 
       <div className="grid grid-cols-1 items-start gap-6 lg:grid-cols-2">
         <Card title="Payments" flush>

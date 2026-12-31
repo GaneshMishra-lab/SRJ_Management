@@ -6,6 +6,7 @@ import { entity } from "@/db/schema/entities";
 import {
   bill,
   itemApproval,
+  itemLabelChange,
   itemPurchased,
   itemSale,
   itemSaleBill,
@@ -17,8 +18,10 @@ import {
   saleReturn,
   supplierReturn,
   supplierReturnSettlement,
+  supplierReturnUse,
 } from "@/db/schema/sales";
-import { correctWeight, creditSupplierReturn, meltItem, returnFromApproval, returnToSupplier, sendOnApproval, setHuid, settleSupplierReturn, settleSupplierReturnFine } from "@/app/actions/stock";
+import { correctWeight, creditSupplierReturn, meltItem, removeReturnSettlement, returnFromApproval, returnToSupplier, settleReturnInMetal, settleReturnInMoney, sendOnApproval, setHuid, settleSupplierReturn, settleSupplierReturnFine, undoSupplierReturn } from "@/app/actions/stock";
+import { RemoveButton } from "@/components/controls";
 import { Card, DateField, Field, Grams, PageHeader, Percent, Rupees, SelectField, Stats, StatusBadge } from "@/components/ui";
 import { ActionForm } from "@/components/ActionForm";
 import { getCurrentUser } from "@/lib/dal";
@@ -26,7 +29,7 @@ import { isUuid } from "@/lib/form";
 import { dateOnly, dateTime, grams, inr, istDate, parseDbDate } from "@/lib/format";
 import { BOOKS_OPENED, getCurrentRates } from "@/lib/ledger";
 import { pieceCost, round2, round3 } from "@/lib/pricing";
-import { billPosition } from "@/lib/purchase-calc";
+import { billPosition, MILLIGRAM, PAISA } from "@/lib/purchase-calc";
 import { billOpen } from "@/lib/purchase-bill";
 import { STANDARD_PURITY, Standard } from "@/lib/standards";
 import { inputClass, linkClass, stockStatus } from "@/lib/styles";
@@ -69,7 +72,7 @@ export default async function StockPiecePage({ params }: { params: Promise<{ id:
   // A piece can be billed more than once if an earlier bill was cancelled.
   const sales = await db
     .select({
-      billId: itemSaleBill.id, date: itemSaleBill.date, cancelledAt: itemSaleBill.cancelledAt, amt: itemSale.amt, soldWeight: itemSale.soldWeight, tagWeight: itemSale.tagWeight, customerName: entity.name,
+      billId: itemSaleBill.id, date: itemSaleBill.date, cancelledAt: itemSaleBill.cancelledAt, amt: itemSale.amt, soldWeight: itemSale.soldWeight, tagWeight: itemSale.tagWeight, soldLabel: itemSale.soldLabel, customerName: entity.name,
       returnedOn: saleReturn.date, returnCredit: saleReturn.amt, returnBill: saleReturn.againstBill,
     })
     .from(itemSale)
@@ -81,6 +84,8 @@ export default async function StockPiecePage({ params }: { params: Promise<{ id:
 
   const weightChanges = await db.select().from(itemWeightChange).where(eq(itemWeightChange.item, id)).orderBy(asc(itemWeightChange.createdAt));
 
+  const labelChanges = await db.select().from(itemLabelChange).where(eq(itemLabelChange.item, id));
+
   const [ret] = await db.select().from(supplierReturn).where(eq(supplierReturn.item, id));
   const [settlement] = ret
     ? await db
@@ -89,10 +94,25 @@ export default async function StockPiecePage({ params }: { params: Promise<{ id:
         .where(eq(supplierReturnSettlement.supplierReturn, ret.id))
     : [];
   const supplierRet = ret ? { ret, settled: settlement?.settled ?? 0 } : undefined;
+  // A return counted in grams comes off later bills; an older one, valued in rupees, is settled here.
+  const byGrams = ret?.netWeight != null;
+  const uses = byGrams
+    ? await db
+        .select({ use: supplierReturnUse, billId: bill.id, billDate: bill.date })
+        .from(supplierReturnUse)
+        .leftJoin(bill, eq(supplierReturnUse.bill, bill.id))
+        .where(eq(supplierReturnUse.supplierReturn, ret.id))
+        .orderBy(asc(supplierReturnUse.createdAt))
+    : [];
+  const fineLeft = round3((ret?.fine ?? 0) - uses.reduce((sum, row) => sum + row.use.fine, 0));
+  const labourLeft = Math.max(0, round2((ret?.labour ?? 0) - uses.reduce((sum, row) => sum + row.use.labour, 0)));
+  // Money or metal can be taken while fine is to come, or labour the supplier agreed to give back.
+  const toSettle = fineLeft > MILLIGRAM || Boolean(ret?.labourBack && labourLeft > PAISA);
+  const canUndo = user.role === "owner" && piece.stock.status === "returned_to_supplier" && ret && uses.length === 0 && !(settlement?.settled);
 
   // The supplier's unpaid bills, which a return can be credited against: those with rupees due
   // (on a bill with no rate yet, only its making and extra charges are in rupees).
-  const openBills = ret
+  const openBills = ret && !byGrams
     ? (await db
         .select({ id: bill.id, date: bill.date, billAmt: bill.billAmt, paidAmt: bill.paidAmt, rate: bill.rate, fine: bill.fine, labour: bill.labour, finePaid: bill.finePaid, adjustment: bill.adjustment, standard: bill.standard, finePure: bill.finePure, billLabour: bill.billLabour, gstPct: bill.gstPct })
         .from(bill)
@@ -116,12 +136,8 @@ export default async function StockPiecePage({ params }: { params: Promise<{ id:
   const status = stockStatus[s.status ?? ""];
   const openApproval = approvals.find((a) => !a.approval.dateBack);
 
-  // What the supplier charged for this piece, as the starting point for a return.
-  // The fine is counted as the bill counts it: pure grams, or for an older bill grams of its standard.
+  // How the bill counted its fine: pure grams, or for an older bill grams of its standard.
   const purity = piece.billFinePure ? 100 : STANDARD_PURITY[(piece.billStandard ?? "995") as Standard] ?? 99.5;
-  const purchaseFine = piece.purchase
-    ? round3(((s.netWeight ?? 0) * ((s.melting ?? 0) + (piece.purchase.wastage ?? 0))) / purity)
-    : 0;
   const returnDue = supplierRet ? round2((supplierRet.ret.amt ?? 0) - supplierRet.settled) : 0;
 
   // What the piece cost the shop, and what the same metal and charges come to at today's rate.
@@ -199,7 +215,7 @@ export default async function StockPiecePage({ params }: { params: Promise<{ id:
       when: sale.date,
       text: (
         <>
-          Sold to {sale.customerName ?? "customer"} for {inr(sale.amt)}
+          Sold {sale.soldLabel != null && <>as #{sale.soldLabel} </>}to {sale.customerName ?? "customer"} for {inr(sale.amt)}
           {sale.soldWeight != null && <> at {grams(sale.soldWeight)} on the scale (tag {grams(sale.tagWeight ?? s.netWeight)})</>}
           {" "}(<Link href={`/sales/${sale.billId}`} className={linkClass}>bill</Link>)
         </>
@@ -210,9 +226,10 @@ export default async function StockPiecePage({ params }: { params: Promise<{ id:
     }
     if (sale.returnBill) {
       const weighed = weightChanges.find((change) => change.againstBill === sale.returnBill);
+      const relabelled = labelChanges.find((change) => change.againstBill === sale.returnBill);
       timeline.push({
         when: sale.returnedOn,
-        text: <>Brought back by {sale.customerName ?? "the customer"} for a credit of {inr(sale.returnCredit)}; back in stock{weighed && <> at {grams(weighed.newNet)}, weighed again (was {grams(weighed.oldNet)})</>} (<Link href={`/sales/${sale.returnBill}`} className={linkClass}>bill</Link>)</>,
+        text: <>Brought back by {sale.customerName ?? "the customer"} for a credit of {inr(sale.returnCredit)}; back in stock{weighed && <> at {grams(weighed.newNet)}, weighed again (was {grams(weighed.oldNet)})</>}{relabelled && <>; relabelled from #{relabelled.oldLabel} to #{relabelled.newLabel}</>} (<Link href={`/sales/${sale.returnBill}`} className={linkClass}>bill</Link>)</>,
       });
     }
   }
@@ -220,7 +237,12 @@ export default async function StockPiecePage({ params }: { params: Promise<{ id:
     timeline.push({ when: change.date, text: `Weight corrected from ${grams(change.oldNet)} to ${grams(change.newNet)}${change.reason ? ` (${change.reason})` : ""}` });
   }
   if (supplierRet) {
-    timeline.push({ when: supplierRet.ret.date, text: `Returned to supplier at ${inr(supplierRet.ret.amt)} / ${grams(supplierRet.ret.fine)} fine` });
+    timeline.push({
+      when: supplierRet.ret.date,
+      text: byGrams
+        ? `Returned to supplier: ${grams(supplierRet.ret.netWeight)}, ${grams(supplierRet.ret.fine)} fine`
+        : `Returned to supplier at ${inr(supplierRet.ret.amt)} / ${grams(supplierRet.ret.fine)} fine`,
+    });
   }
   if (melt) {
     timeline.push({ when: melt.date, text: `Melted into langdi: ${grams(melt.weight)} at about ${melt.estPurity}% purity` });
@@ -296,11 +318,40 @@ export default async function StockPiecePage({ params }: { params: Promise<{ id:
             </ActionForm>
           </Card>
 
-          {piece.purchase && !opening && (
-            <Card title="Return to supplier" hint="The purchase bill stays as it is; the return is settled separately.">
+          {piece.purchase && opening && (
+            <Card title="Return to supplier" hint="This piece was in the shop before the books were opened, so there is no bill for it. The supplier then owes its fine, weight × (melting + wastage), which comes off their next bill.">
               <ActionForm action={returnToSupplier.bind(null, id)} submitLabel="Return piece">
-                <Rupees label="Value taken back (₹)" name="amt" defaultValue={piece.purchase.amt ?? undefined} required />
-                <Field label="Fine weight (g)" name="fine" type="number" step="0.001" min="0" defaultValue={purchaseFine} />
+                <SelectField
+                  label="Supplier taking it back"
+                  name="supplier"
+                  defaultValue=""
+                  options={[{ value: "", label: "Select..." }, ...holders.filter((holder) => holder.type === "supplier").map((holder) => ({ value: holder.id, label: holder.name ?? "Supplier" }))]}
+                />
+                <Grams label="Weight taken back (g)" name="weight" defaultValue={s.netWeight ?? undefined} required />
+                <div className="grid grid-cols-2 gap-4">
+                  <Percent label="Melting (%)" name="melting" min="0.001" defaultValue={s.melting ?? undefined} required />
+                  <Percent label="Wastage (%)" name="wastage" min="0" defaultValue={piece.purchase.wastage ?? 0} required />
+                </div>
+                <p className="text-[13px] text-fg-3">Filled from the opening stock figures. Change them to what the supplier has agreed.</p>
+                <div className="grid grid-cols-2 gap-4">
+                  <Field label="Making (₹/g)" name="making" type="number" step="0.01" min="0" />
+                  <Field label="Extra charges (₹)" name="extraCharges" type="number" step="0.01" min="0" />
+                </div>
+                <p className="text-[13px] text-fg-3">Only if the supplier gives these back; otherwise leave empty.</p>
+                <DateField />
+              </ActionForm>
+            </Card>
+          )}
+
+          {piece.purchase && !opening && (
+            <Card title="Return to supplier" hint="For a defective piece. The supplier then owes its fine, weight × (melting + wastage), which comes off their next bill. The purchase bill stays as it is.">
+              <ActionForm action={returnToSupplier.bind(null, id)} submitLabel="Return piece">
+                <Grams label="Weight taken back (g)" name="weight" defaultValue={(piece.purchase.netWeight || piece.purchase.grossWeight) ?? undefined} required />
+                <p className="text-[13px] text-fg-3">Melting {piece.purchase.melting ?? 0}% + wastage {piece.purchase.wastage ?? 0}%, as billed.</p>
+                <label className="flex items-start gap-2 text-sm text-fg">
+                  <input type="checkbox" name="labourBack" className="mt-0.5 h-4 w-4 accent-current" />
+                  Supplier also gives back its making and extra charges ({inr(round2((piece.purchase.making ?? 0) * (piece.purchase.netWeight || piece.purchase.grossWeight || 0) + (piece.purchase.extraCharges ?? 0)))})
+                </label>
                 <DateField />
               </ActionForm>
             </Card>
@@ -332,7 +383,79 @@ export default async function StockPiecePage({ params }: { params: Promise<{ id:
         </Card>
       )}
 
-      {supplierRet && (
+      {supplierRet && byGrams && (
+        <Card
+          title="Supplier return"
+          hint={`${grams(supplierRet.ret.fine)} fine owed by the supplier · ${grams(fineLeft)} still to come`}
+        >
+          <p className="text-sm text-fg-2">
+            {grams(supplierRet.ret.netWeight)} at {supplierRet.ret.melting ?? 0}% melting + {supplierRet.ret.wastage ?? 0}% wastage.
+            {" "}Making and extra of {inr(supplierRet.ret.labour)}: {supplierRet.ret.labourBack ? "the supplier gives them back." : "not given back (can be changed on the next bill)."}
+          </p>
+          {uses.length > 0 && (
+            <ul className="mt-3 space-y-2 text-sm text-fg-2">
+              {uses.map(({ use, billId, billDate }) => (
+                <li key={use.id} className="flex flex-wrap items-center justify-between gap-2">
+                  {billId ? (
+                    <span>
+                      {grams(use.fine)} fine{use.labour > 0 ? ` and ${inr(use.labour)}` : ""} off the <Link href={`/purchases/${billId}`} className={linkClass}>bill of {dateOnly(billDate)}</Link>
+                    </span>
+                  ) : (
+                    <>
+                      <span>
+                        {dateTime(use.date)}: {use.mode === "metal"
+                          ? `${grams(use.metalWeight)} of ${use.standard} handed back${use.amt ? ` and ${inr(use.amt)} of making and extra` : ""}`
+                          : `${inr(use.amt)} received (${use.mode}) for ${[use.fine > 0 ? `${grams(use.fine)} fine` : null, use.labour > 0 ? "making and extra" : null].filter(Boolean).join(" and ")}`}
+                      </span>
+                      {user.role === "owner" && <RemoveButton action={removeReturnSettlement.bind(null, use.id)} label="Remove this settlement" />}
+                    </>
+                  )}
+                </li>
+              ))}
+            </ul>
+          )}
+
+          {toSettle && (
+            <div className="mt-6 border-t border-line pt-4">
+              <p className="mb-4 text-[13px] text-fg-3">It comes off their next bill by itself. Use these only if they settle without one.</p>
+              <div className="grid grid-cols-1 items-start gap-x-8 gap-y-6 lg:grid-cols-2">
+                {fineLeft > MILLIGRAM && (
+                  <div>
+                    <h3 className="mb-3 text-sm font-semibold text-fg">Fine handed back</h3>
+                    <ActionForm action={settleReturnInMetal.bind(null, supplierRet.ret.id)} submitLabel="Record fine">
+                      <Grams label="Weight received (g)" name="weight" required />
+                      <SelectField label="Standard" name="standard" options={["995", "999"]} />
+                      {labourLeft > PAISA && (
+                        <>
+                          <Rupees label="Making and extra paid with it (₹, optional)" name="labour" max={labourLeft} />
+                          <SelectField label="Paid into" name="mode" options={[{ value: "cash", label: "Cash (Vault)" }, { value: "online", label: "Online (Bank)" }]} />
+                        </>
+                      )}
+                      <DateField />
+                    </ActionForm>
+                  </div>
+                )}
+                <div>
+                  <h3 className="mb-3 text-sm font-semibold text-fg">Money received</h3>
+                  <ActionForm action={settleReturnInMoney.bind(null, supplierRet.ret.id)} submitLabel="Record money">
+                    {fineLeft > MILLIGRAM && (
+                      <>
+                        <Field label="Fine they are paying for (g)" name="fine" type="number" step="0.001" min="0" max={fineLeft} defaultValue={fineLeft} />
+                        <Rupees label="Money for that fine (₹)" name="amt" />
+                      </>
+                    )}
+                    {labourLeft > PAISA && <Rupees label="Money for making and extra (₹, optional)" name="labour" max={labourLeft} />}
+                    <SelectField label="Received in" name="mode" options={[{ value: "cash", label: "Cash (Vault)" }, { value: "online", label: "Online (Bank)" }]} />
+                    <DateField />
+                  </ActionForm>
+                </div>
+              </div>
+            </div>
+          )}
+        </Card>
+      )}
+
+      {supplierRet && !byGrams && (
         <Card
           title="Supplier return"
           hint={`Value ${inr(supplierRet.ret.amt)} · settled ${inr(supplierRet.settled)} · still owed by supplier ${inr(returnDue)}`}
@@ -376,6 +499,14 @@ export default async function StockPiecePage({ params }: { params: Promise<{ id:
               )}
             </div>
           )}
+        </Card>
+      )}
+
+      {canUndo && (
+        <Card title="Undo the return" hint="For a return recorded by mistake: the piece goes back into stock under the same label." className="max-w-md">
+          <ActionForm action={undoSupplierReturn.bind(null, ret.id)} submitLabel="Undo return" tone="secondary">
+            <Field label="Reason" name="reason" type="text" required />
+          </ActionForm>
         </Card>
       )}
     </div>

@@ -21,7 +21,7 @@ export async function saleBillForPrint(id: string) {
     db
       .select({
         id: itemSale.id,
-        label: itemStock.label,
+        label: sql<number | null>`coalesce(${itemSale.soldLabel}, ${itemStock.label})`.mapWith(Number),
         huid: itemStock.huid,
         typeName: itemType.name,
         pieces: itemSale.pieces,
@@ -42,7 +42,7 @@ export async function saleBillForPrint(id: string) {
       .leftJoin(itemStock, eq(itemSale.item, itemStock.id))
       .leftJoin(itemType, sql`${itemType.id} = coalesce(${itemStock.itemType}, ${itemSale.itemType})`)
       .where(eq(itemSale.bill, id))
-      .orderBy(asc(itemSale.createdAt), asc(itemStock.label)),
+      .orderBy(asc(itemSale.createdAt), asc(sql`coalesce(${itemSale.soldLabel}, ${itemStock.label})`)),
     db
       .select({ id: itemSaleMisc.id, name: miscItem.name, unit: miscItem.unit, qty: itemSaleMisc.qty, unitPrice: itemSaleMisc.unitPrice, amt: itemSaleMisc.amt })
       .from(itemSaleMisc)

@@ -3,6 +3,7 @@ import { miscBalances } from "@/lib/misc-stock";
 import { itemPurchased, itemStock, itemType, looseStockLedger } from "@/db/schema/sales";
 import { and, count, desc, eq, isNull } from "drizzle-orm";
 import { looseBalances, looseFromPurchase } from "@/lib/loose";
+import { oldLabelsByPiece } from "@/lib/piece-label";
 import { InventoryManager } from "@/components/InventoryManager";
 import { getCurrentUser } from "@/lib/dal";
 
@@ -31,10 +32,13 @@ export default async function InventoryPage() {
     .leftJoin(itemType, eq(itemStock.itemType, itemType.id))
     .orderBy(desc(itemStock.createdAt));
 
+  const oldLabels = await oldLabelsByPiece();
+
   // Transform data for the UI
   const inventory = rawInventory.map(({ purchaseId, weight, ...item }) => ({
     ...item,
     netWeight: weight,
+    oldLabels: oldLabels.get(item.id),
     isNew: !!purchaseId, // otherwise a refurbished old item
   }));
 

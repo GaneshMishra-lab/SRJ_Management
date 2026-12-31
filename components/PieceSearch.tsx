@@ -132,6 +132,7 @@ export function PieceSearch<T extends SearchablePiece>({
                   >
                     <span className={`min-w-0 flex-1 truncate ${away ? "text-fg-3" : "text-fg"}`}>
                       <span className="font-medium">{piece.typeName ?? "Piece"} #{piece.label ?? "-"}</span>
+                      {piece.oldLabels?.length ? <span className="text-fg-3"> (was {piece.oldLabels.map((label) => `#${label}`).join(", ")})</span> : null}
                       <span className="text-fg-3"> · {piece.metal ?? "-"}</span>
                       {piece.huid && <span className="text-fg-3"> · {piece.huid}</span>}
                     </span>

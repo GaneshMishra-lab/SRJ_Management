@@ -1,7 +1,7 @@
 "use server";
 
 import { db } from "@/db";
-import { bill, itemOrder, itemPurchased, itemStock, itemType, billPayment, langdiLedger, looseStockLedger, supplierFineEntry } from "@/db/schema/sales";
+import { bill, itemOrder, itemPurchased, itemStock, itemType, billPayment, langdiLedger, looseStockLedger, supplierFineEntry, supplierReturn, supplierReturnUse } from "@/db/schema/sales";
 import { loanEntry } from "@/db/schema/finance";
 import { entity } from "@/db/schema/entities";
 import { and, eq, inArray, sql } from "drizzle-orm";
@@ -15,7 +15,8 @@ import { dateOnly, grams, inr, istDate, istTime, parseDbDate } from "@/lib/forma
 import { entryDate, fail, FormState, isUuid, num, text, UserError } from "@/lib/form";
 import { eraseCash, isCashMode, locationFor, recordCash, rewriteCash } from "@/lib/ledger";
 import { GST_PCT, round2, round3 } from "@/lib/pricing";
-import { amountLeeway, billFigures, FINE_LEEWAY, lineFigures, MILLIGRAM, PAISA, type BillPosition } from "@/lib/purchase-calc";
+import { amountLeeway, billFigures, FINE_LEEWAY, lineFigures, MILLIGRAM, PAISA, type BillPosition, type ReturnCredit } from "@/lib/purchase-calc";
+import { supplierReturns } from "@/lib/supplier-return";
 import { billFineStandard, billStandard, fineHeld, loanAccountFor, loanBalance, lockBill, refreshBill, tiedToSupplier } from "@/lib/purchase-bill";
 
 export async function createSupplier(name: string, contact?: string) {
@@ -73,6 +74,9 @@ export type PurchasePayload = {
   fineAdjustment?: number;
   billLabour?: number; // rupees of labour on the whole bill, after GST
   gst?: boolean; // the supplier charges GST (GST_PCT)
+  // Pieces sent back earlier that are taken off this bill, and for each whether the supplier
+  // gives its making and extra charges back too.
+  returns?: { id: string; labourBack: boolean }[];
   paidAmt: number; // paid along with the bill, in rupees
   mode: string;
   // The supplier's credit on what is left unpaid: a number of days from the bill's day, or the
@@ -104,11 +108,41 @@ function revalidatePurchases(billId?: string) {
   revalidatePath("/loans/[kind]/[id]", "page");
   revalidatePath("/parties");
   revalidatePath("/metal");
+  revalidatePath("/parties/[id]", "page");
+  revalidatePath("/inventory/[id]", "page");
+}
+
+// The returned pieces chosen on the form, locked, with what of each is still to come. The labour
+// choice made on the bill is kept on the return. `billId` is the bill being corrected: what it had
+// taken off is given back first.
+async function returnCredits(tx: Tx, payload: PurchasePayload, billId?: string): Promise<ReturnCredit[]> {
+  if (billId) await tx.delete(supplierReturnUse).where(eq(supplierReturnUse.bill, billId));
+  const chosen = new Map((payload.returns ?? []).map((ret) => [ret.id, Boolean(ret.labourBack)]));
+  if (chosen.size === 0) return [];
+  if (![...chosen.keys()].every(isUuid) || !isUuid(payload.supplierId)) throw new UserError("A returned piece on the form was not found. Reload the page.");
+  // Locked so that two bills cannot take off the same return.
+  await tx.select({ id: supplierReturn.id }).from(supplierReturn).where(inArray(supplierReturn.id, [...chosen.keys()])).for("update");
+  const found = (await supplierReturns(tx, { supplier: payload.supplierId }))
+    .filter((ret) => chosen.has(ret.id) && ret.metal === payload.metal);
+  if (found.length !== chosen.size) throw new UserError("A returned piece on the form is not this supplier's or this metal's. Reload the page.");
+
+  const credits: ReturnCredit[] = [];
+  for (const ret of found) {
+    const labourBack = chosen.get(ret.id)!;
+    if (labourBack !== ret.labourBack) await tx.update(supplierReturn).set({ labourBack, updatedAt: new Date() }).where(eq(supplierReturn.id, ret.id));
+    credits.push({ id: ret.id, fine: ret.fineLeft, labour: labourBack ? Math.max(0, round2(ret.billedLabour - ret.labourUsed)) : 0 });
+  }
+  return credits;
+}
+
+async function saveReturnUses(tx: Tx, billId: string, uses: ReturnCredit[]) {
+  if (uses.length === 0) return;
+  await tx.insert(supplierReturnUse).values(uses.map((use) => ({ supplierReturn: use.id, bill: billId, fine: use.fine, labour: use.labour })));
 }
 
 // The bill's figures from a payload, after checking what the form cannot be trusted with. An edit
 // checks the payment with the bill itself: money already paid may be more than the corrected bill.
-function parsePurchase(payload: PurchasePayload, editing = false) {
+function parsePurchase(payload: PurchasePayload, returns: ReturnCredit[], editing = false) {
   if (!isUuid(payload.supplierId)) throw new UserError("Choose a supplier.");
   if (payload.metal !== "Gold" && payload.metal !== "Silver") throw new UserError("Choose gold or silver.");
   if (!isStandard(payload.standard)) throw new UserError("Choose the bill's standard.");
@@ -138,10 +172,10 @@ function parsePurchase(payload: PurchasePayload, editing = false) {
   if (billLabour < 0) throw new UserError("The bill's labour cannot be below zero.");
   if (Math.abs(fineAdjustment) > FINE_LEEWAY + MILLIGRAM) throw new UserError(`The fine on the paper bill can differ from the items' fine by at most ${FINE_LEEWAY.toFixed(3)} g.`);
   const gstPct = payload.gst ? GST_PCT : null;
-  const unadjusted = billFigures(items, { standard: payload.standard, rate, fineAdjustment, billLabour, gstPct });
+  const unadjusted = billFigures(items, { standard: payload.standard, rate, fineAdjustment, billLabour, gstPct, returns });
   const leeway = amountLeeway(rate ? unadjusted.billAmt : unadjusted.charges);
   if (Math.abs(adjustment) > leeway + PAISA) throw new UserError(`The amount on the paper bill can differ from the worked-out amount by at most ${inr(leeway)} (10%).`);
-  const figures = billFigures(items, { standard: payload.standard, rate, adjustment, fineAdjustment, billLabour, gstPct });
+  const figures = billFigures(items, { standard: payload.standard, rate, adjustment, fineAdjustment, billLabour, gstPct, returns });
   if (figures.fine < -MILLIGRAM) throw new UserError("The fine adjustment takes off more fine than the items come to.");
   // A discount can come off the rupees of the bill, never more. Without a rate those are only the
   // making and extra charges: the fine is owed in grams.
@@ -201,10 +235,10 @@ const itemValues = (item: ReturnType<typeof parsePurchase>["items"][number], sta
 export async function createPurchase(payload: PurchasePayload) {
   const user = await getCurrentUser();
   try {
-    const p = parsePurchase(payload);
     // The bill, the pieces received and any payment made with it all carry the bill's own date.
-    const date = entryDate(p.date, p.time);
+    const date = entryDate(payload.date, payload.time);
     await db.transaction(async (tx) => {
+      const p = parsePurchase(payload, await returnCredits(tx, payload));
       await checkTypes(tx, p.metal, p.items);
       const owes = p.figures.billAmt > p.paidAmt + PAISA || (!p.rate && p.figures.fine > MILLIGRAM);
       const dueDate = owes ? parseDue(p.dueDate, p.creditDays, date) : null;
@@ -221,11 +255,14 @@ export async function createPurchase(payload: PurchasePayload) {
         fineAdjustment: p.fineAdjustment || null,
         billLabour: p.billLabour || null,
         gstPct: p.gstPct,
+        returnFine: p.figures.returnFine || null,
+        returnLabour: p.figures.returnLabour || null,
         finePaid: 0,
         billAmt: p.figures.billAmt,
         paidAmt: 0,
         dueDate,
       }).returning();
+      await saveReturnUses(tx, newBill.id, p.figures.uses);
 
       if (p.paidAmt > 0) {
         // Written in the same moment as the bill, which is how it is known later as paid with it.
@@ -247,7 +284,7 @@ export async function createPurchase(payload: PurchasePayload) {
         await orderArrived(tx, newItem.order);
       }
       const { row } = await refreshBill(tx, newBill.id);
-      await logAudit(tx, user.id, { tableName: "bill", recordId: newBill.id, action: "insert", newValues: { ...row, items: p.items, paidAmt: p.paidAmt, mode: p.mode } });
+      await logAudit(tx, user.id, { tableName: "bill", recordId: newBill.id, action: "insert", newValues: { ...row, items: p.items, returns: p.figures.uses, paidAmt: p.paidAmt, mode: p.mode } });
     });
 
     revalidatePurchases();
@@ -323,10 +360,11 @@ export async function editPurchase(billId: string, payload: PurchasePayload, rea
   try {
     if (!isUuid(billId)) throw new UserError("Bill not found.");
     if (!reason.trim()) throw new UserError("Write what was wrong with the bill.");
-    const p = parsePurchase(payload, true);
 
     await db.transaction(async (tx) => {
       const { row: was, position: wasAt } = await lockBill(tx, billId);
+      const oldUses = await tx.select().from(supplierReturnUse).where(eq(supplierReturnUse.bill, billId));
+      const p = parsePurchase(payload, await returnCredits(tx, payload, billId), true);
       const oldItems = await tx.select().from(itemPurchased).where(eq(itemPurchased.bill, billId)).for("update");
       const inShop = await labelledItems(tx, oldItems.map((item) => item.id));
       const names = new Map((await tx.select({ id: itemType.id, name: itemType.name }).from(itemType)).map((type) => [type.id, type.name]));
@@ -375,8 +413,10 @@ export async function editPurchase(billId: string, payload: PurchasePayload, rea
       await tx.update(bill).set({
         supplier: p.supplierId, date, metal: p.metal, standard: p.standard, rate: p.rate,
         fine: p.figures.fine, labour: p.figures.labour, adjustment: p.adjustment || null,
-        finePure: true, fineAdjustment: p.fineAdjustment || null, billLabour: p.billLabour || null, gstPct: p.gstPct, updatedAt: new Date(),
+        finePure: true, fineAdjustment: p.fineAdjustment || null, billLabour: p.billLabour || null, gstPct: p.gstPct,
+        returnFine: p.figures.returnFine || null, returnLabour: p.figures.returnLabour || null, updatedAt: new Date(),
       }).where(eq(bill.id, billId));
+      await saveReturnUses(tx, billId, p.figures.uses);
 
       for (const item of oldItems) {
         const next = sent.get(item.id);
@@ -430,8 +470,8 @@ export async function editPurchase(billId: string, payload: PurchasePayload, rea
         tableName: "bill",
         recordId: billId,
         action: "update",
-        oldValues: { ...was, items: oldItems, paidWithBill: first },
-        newValues: { ...row, items: p.items, paidWithBill: { amt: p.paidAmt, mode: p.mode }, edited: reason.trim() },
+        oldValues: { ...was, items: oldItems, returns: oldUses, paidWithBill: first },
+        newValues: { ...row, items: p.items, returns: p.figures.uses, paidWithBill: { amt: p.paidAmt, mode: p.mode }, edited: reason.trim() },
       });
     });
 

@@ -11,7 +11,8 @@ import type { Credit } from "@/components/CreditFields";
 import { Card, Field, Notice, SelectField, SummaryRow } from "@/components/ui";
 import { DraftBanner, useBillDraft } from "@/components/BillDraft";
 import { btn, iconButtonClass, inputClass, labelClass } from "@/lib/styles";
-import { grams, inr, istDate } from "@/lib/format";
+import { dateOnly, grams, inr, istDate } from "@/lib/format";
+import type { OpenReturn } from "@/lib/supplier-return";
 import { AMOUNT_LEEWAY_PCT, amountLeeway, billFigures, FINE_LEEWAY, finePrice, MILLIGRAM, PAISA } from "@/lib/purchase-calc";
 import { GST_PCT, round2, round3 } from "@/lib/pricing";
 import { STANDARDS, Standard } from "@/lib/standards";
@@ -19,6 +20,8 @@ import { STANDARDS, Standard } from "@/lib/standards";
 type Supplier = { id: string; name: string | null };
 type ItemType = { id: string; name: string; metal: string | null };
 type OpenOrder = { id: string; name: string | null; metal: string | null; customerName: string | null };
+// What was changed on the form about one returned piece; anything not set keeps its default.
+type ReturnPick = { take?: boolean; labourBack?: boolean };
 
 // An item as the form holds it. `inShop` is set for an item of a saved bill that is already
 // labelled or in loose stock: its type and weights are locked and it cannot be removed.
@@ -27,6 +30,7 @@ type FormItem = PurchasePayload["items"][number] & { inShop?: boolean };
 // A saved bill opened for correction (owner only).
 export type PurchaseEdit = {
   id: string;
+  usedReturns: string[]; // returned pieces this bill already takes off
   initial: {
     supplierId: string;
     metal: "Gold" | "Silver";
@@ -57,6 +61,7 @@ export function PurchaseForm({
   suppliers,
   itemTypes,
   orders,
+  returns,
   date,
   metal,
   onSaved,
@@ -66,6 +71,7 @@ export function PurchaseForm({
   suppliers: Supplier[];
   itemTypes: ItemType[];
   orders: OpenOrder[];
+  returns: OpenReturn[];
   // Given when the place the form is opened from settles the metal (a purchase head of the day
   // book): the bill is of that metal and the choice is not offered.
   metal?: "Gold" | "Silver";
@@ -95,6 +101,18 @@ export function PurchaseForm({
   const [credit, setCredit] = useState<Credit>({ creditDays: "", dueDate: "" });
   const [reason, setReason] = useState("");
   const [standard, setStandard] = useState<Standard>(start?.standard ?? "995");
+  // Returned pieces: a new bill takes off all of its supplier's unless unticked; a saved one, those
+  // it already took.
+  const [picks, setPicks] = useState<Record<string, ReturnPick>>({});
+  const takes = (ret: OpenReturn, chosen: Record<string, ReturnPick>) => chosen[ret.id]?.take ?? (edit ? edit.usedReturns.includes(ret.id) : true);
+  const givesLabour = (ret: OpenReturn, chosen: Record<string, ReturnPick>) => chosen[ret.id]?.labourBack ?? ret.labourBack;
+  const labourOwed = (ret: OpenReturn) => Math.max(0, round2(ret.billedLabour - ret.labourUsed));
+  const returnsOf = (supplierId: string, billMetal: string) => returns.filter((ret) =>
+    ret.supplier === supplierId && ret.metal === billMetal &&
+    (ret.fineLeft > MILLIGRAM || (ret.labourBack && labourOwed(ret) > PAISA) || Boolean(edit?.usedReturns.includes(ret.id))));
+  const creditsOf = (list: OpenReturn[], chosen: Record<string, ReturnPick>) => list
+    .filter((ret) => takes(ret, chosen))
+    .map((ret) => ({ id: ret.id, fine: ret.fineLeft, labour: givesLabour(ret, chosen) ? labourOwed(ret) : 0 }));
   // The fine and amount printed on the supplier's paper bill, as typed. Empty means the bill is as
   // worked out; otherwise the difference is saved as an adjustment (grams, and rupees).
   // Labour on the whole bill, in rupees, added after GST; and whether the supplier charges GST.
@@ -109,6 +127,7 @@ export function PurchaseForm({
     const was = billFigures(start.items, {
       standard: start.standard, rate: start.rate, adjustment: start.adjustment, fineAdjustment: start.fineAdjustment,
       billLabour: start.billLabour, gstPct: start.gst ? GST_PCT : null,
+      returns: creditsOf(returnsOf(start.supplierId, start.metal), {}),
     });
     return String(start.rate ? was.billAmt : was.charges);
   });
@@ -129,7 +148,8 @@ export function PurchaseForm({
   };
 
   const rate = ratePending ? null : formData.rate || null;
-  const base = { standard, rate, billLabour: Number(billLabour) || 0, gstPct: gst ? GST_PCT : null };
+  const supplierReturnsHere = isNewSupplier ? [] : returnsOf(formData.supplierId, formData.metal);
+  const base = { standard, rate, billLabour: Number(billLabour) || 0, gstPct: gst ? GST_PCT : null, returns: creditsOf(supplierReturnsHere, picks) };
   // As worked out from the items alone, then brought to the paper bill's totals where they are typed.
   const worked = billFigures(items, base);
   const fineAdjustment = paperFine.trim() === "" ? 0 : round3(Number(paperFine) - worked.itemsFine);
@@ -146,7 +166,7 @@ export function PurchaseForm({
   // The credit days and due date are not kept: they are chosen again.
   const kept = {
     formData, ratePending, standard, billLabour, gst, paperFine, paperAmt, billDate, billTime,
-    isNewSupplier, newSupplierName, newSupplierContact, items,
+    isNewSupplier, newSupplierName, newSupplierContact, items, picks,
   };
   const draft = useBillDraft("purchase", kept, {
     enabled: !edit,
@@ -184,6 +204,7 @@ export function PurchaseForm({
     setNewSupplierName(d.newSupplierName);
     setNewSupplierContact(d.newSupplierContact);
     setItems(restored.length ? restored : [blankItem()]);
+    setPicks(d.picks ?? {});
     setDraftDropped([...new Set(dropped)]);
     draft.accept();
   };
@@ -239,6 +260,7 @@ export function PurchaseForm({
       fineAdjustment,
       billLabour: Number(billLabour) || 0,
       gst,
+      returns: supplierReturnsHere.filter((ret) => takes(ret, picks)).map((ret) => ({ id: ret.id, labourBack: givesLabour(ret, picks) })),
       date: billDate || undefined,
       time: billTime || undefined,
       ...(edit ? {} : credit),
@@ -550,6 +572,38 @@ export function PurchaseForm({
           </button>
         </Card>
 
+        {supplierReturnsHere.length > 0 && (
+          <Card title="Returned pieces to take off" hint="Sent back to this supplier earlier. Their fine comes off this bill, and GST is on what is left. What this bill cannot take stays for the next one.">
+            <ul className="divide-y divide-line">
+              {supplierReturnsHere.map((ret) => {
+                const taken = takes(ret, picks);
+                const use = figures.uses.find((u) => u.id === ret.id);
+                const set = (change: ReturnPick) => setPicks({ ...picks, [ret.id]: { ...picks[ret.id], ...change } });
+                return (
+                  <li key={ret.id} className="space-y-2 py-3 first:pt-0 last:pb-0">
+                    <label className="flex items-start gap-2 text-sm text-fg">
+                      <input type="checkbox" checked={taken} onChange={(e) => set({ take: e.target.checked })} className="mt-0.5 h-4 w-4 accent-current" />
+                      <span>
+                        {ret.pieceName} · {grams(ret.netWeight)} returned {dateOnly(ret.date)}
+                        <span className="block text-[13px] text-fg-3 tabular-nums">
+                          {grams(ret.fineLeft)} fine to come
+                          {taken && use && Math.abs(use.fine - ret.fineLeft) > MILLIGRAM ? ` · ${grams(use.fine)} off this bill, the rest later` : ""}
+                        </span>
+                      </span>
+                    </label>
+                    {taken && labourOwed(ret) > PAISA && (
+                      <label className="flex items-center gap-2 pl-6 text-sm text-fg-2">
+                        <input type="checkbox" checked={givesLabour(ret, picks)} onChange={(e) => set({ labourBack: e.target.checked })} className="h-4 w-4 accent-current" />
+                        Supplier gives back its making and extra charges ({inr(labourOwed(ret))})
+                      </label>
+                    )}
+                  </li>
+                );
+              })}
+            </ul>
+          </Card>
+        )}
+
         <Card title="Labour and GST">
           <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
             <Field
@@ -580,7 +634,7 @@ export function PurchaseForm({
         <Card title="Totals on the paper bill" hint="Optional. When the supplier's bill differs a little from what the items work out to, type its totals here; the difference is kept as an adjustment, so this bill matches the paper.">
           <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
             <Field
-              label={`Fine on the paper bill (g)`}
+              label={figures.returnFine > 0 ? "Fine of the items on the paper bill (g)" : "Fine on the paper bill (g)"}
               type="number"
               step="0.001"
               min="0"
@@ -592,7 +646,7 @@ export function PurchaseForm({
                 : `Worked out ${grams(worked.itemsFine)}. May differ by up to ± ${grams(FINE_LEEWAY)}.`}
             />
             <Field
-              label={rate ? "Amount on the paper bill (₹)" : "Making and extra on the paper bill (₹)"}
+              label={`${rate ? "Amount on the paper bill (₹)" : "Making and extra on the paper bill (₹)"}${figures.returnFine > 0 || figures.returnLabour > 0 ? ", after returns" : ""}`}
               type="number"
               step="0.01"
               min="0"
@@ -646,8 +700,10 @@ export function PurchaseForm({
                   value={`${grams(lot.netWeight)} → ${grams(lot.fine)}`}
                 />
               ))}
+              {figures.returnFine > 0 && <SummaryRow label="Returned pieces (off)" value={`− ${grams(figures.returnFine)}`} />}
               <SummaryRow label={`Fine ${formData.metal.toLowerCase()} owed`} value={grams(figures.fine)} />
               {fineAdjustment !== 0 && <SummaryRow label="of which adjustment" value={`${fineAdjustment < 0 ? "−" : "+"} ${grams(Math.abs(fineAdjustment))}`} />}
+              {figures.returnLabour > 0 && <SummaryRow label="Returned making and extra (off)" value={`− ${inr(figures.returnLabour)}`} />}
               <SummaryRow label="Making and extra charges" value={inr(figures.labour)} />
               {gst && <SummaryRow label={`GST ${GST_PCT}%${rate ? "" : " (on making, so far)"}`} value={inr(figures.gst)} />}
               {Number(billLabour) > 0 && <SummaryRow label="Labour on the bill" value={inr(Number(billLabour))} />}

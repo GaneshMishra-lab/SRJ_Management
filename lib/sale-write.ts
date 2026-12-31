@@ -32,7 +32,7 @@ import { miscBalances } from "@/lib/misc-stock";
 import { type BillDetails, parseBillDetails } from "@/lib/bill-details";
 import { finYearOf, nextBillNo, seriesFor } from "@/lib/bill-number";
 import { heldFor, payOldDues } from "@/lib/sale-payments";
-import { assertNotReturnedFrom, type ExcessTo, isExcessTo, prepareReturns, takeBack, undoReturns } from "@/lib/sale-return";
+import { assertNotReturnedFrom, type ExcessTo, isExcessTo, prepareReturns, type ReturnedLabels, takeBack, undoReturns } from "@/lib/sale-return";
 
 // Writing a sale bill, for a new bill and for one being corrected. A correction first takes the
 // bill's own effects back out (unwriteSale), then writes it again under the same id (writeSale),
@@ -160,7 +160,7 @@ export type ParsedSale = ReturnType<typeof parseSale>;
 
 // For a bill being corrected: its id, when it was first written (rows written with it keep that
 // time, which is how they are told from later payments), and the later payments, which stay.
-export type Rewrite = { id: string; createdAt: Date; laterPaid: number; firstLater: string | null };
+export type Rewrite = { id: string; createdAt: Date; laterPaid: number; firstLater: string | null; returned: ReturnedLabels };
 
 // Writes the bill and everything that goes with it. Returns the bill's id and what it set aside.
 export async function writeSale(tx: Tx, userId: number, sale: ParsedSale, rewrite?: Rewrite) {
@@ -407,7 +407,7 @@ export async function writeSale(tx: Tx, userId: number, sale: ParsedSale, rewrit
   }
 
   const returned = ready
-    ? await takeBack(tx, userId, { ready, billId: saleBill.id, customerId, date, onBill, excess, excessTo: returnExcess, createdAt })
+    ? await takeBack(tx, userId, { ready, billId: saleBill.id, customerId, date, onBill, excess, excessTo: returnExcess, createdAt, had: rewrite?.returned })
     : null;
 
   if (paidOnBill > 0 && isCashMode(sale.mode)) {
@@ -543,8 +543,8 @@ export async function unwriteSale(tx: Tx, saleId: string) {
 
   return {
     bill,
-    rewrite: { id: saleId, createdAt, laterPaid, firstLater } satisfies Rewrite,
-    before: { bill, lines, misc: miscLines, payments: own, lendUsed, oldMetal: exchanged, returns: returnsUndone },
+    rewrite: { id: saleId, createdAt, laterPaid, firstLater, returned: returnsUndone.labels } satisfies Rewrite,
+    before: { bill, lines, misc: miscLines, payments: own, lendUsed, oldMetal: exchanged, returns: { ...returnsUndone, labels: Object.fromEntries(returnsUndone.labels) } },
     alsoPaid: { sale: otherBills.map((row) => row.id), loan: loans.map((row) => row.id), repair: repairs.map((row) => row.id) },
   };
 }
