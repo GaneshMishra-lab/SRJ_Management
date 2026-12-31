@@ -218,6 +218,20 @@
       "when": 1798720727549,
       "tag": "0030_repair_karigar",
       "breakpoints": true
+    },
+    {
+      "idx": 31,
+      "version": "7",
+      "when": 1798723837054,
+      "tag": "0031_old_metal_out",
+      "breakpoints": true
+    },
+    {
+      "idx": 32,
+      "version": "7",
+      "when": 1798728299807,
+      "tag": "0032_old_metal_reason",
+      "breakpoints": true
     }
   ]
 }

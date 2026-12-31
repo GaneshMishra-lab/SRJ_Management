@@ -5,12 +5,13 @@ import { asc, eq } from "drizzle-orm";
 import { db } from "@/db";
 import { entity } from "@/db/schema/entities";
 import { itemStock, itemType, oldItem, oldItemPayment } from "@/db/schema/sales";
-import { deleteOldItem, meltOldItem, payOldItem, refurbishOldItem } from "@/app/actions/oldgold";
+import { deleteOldItem, payOldItem, refurbishOldItem } from "@/app/actions/oldgold";
 import { RemoveButton } from "@/components/controls";
 import { ActionForm } from "@/components/ActionForm";
 import { Card, DateField, Field, Grams, linkClass, ModeField, PageHeader, Percent, Rupees, SelectField, Stats, StatusBadge } from "@/components/ui";
 import { getCurrentUser } from "@/lib/dal";
 import { isUuid } from "@/lib/form";
+import { meltedSince } from "@/lib/old-metal";
 import { dateOnly, dateTime, grams, inr } from "@/lib/format";
 import { round2 } from "@/lib/pricing";
 
@@ -30,6 +31,7 @@ export default async function OldItemPage({ params }: { params: Promise<{ id: st
   const payments = await db.select().from(oldItemPayment).where(eq(oldItemPayment.oldItem, id)).orderBy(asc(oldItemPayment.date));
   const [piece] = await db.select({ id: itemStock.id }).from(itemStock).where(eq(itemStock.oldItemSource, id));
   const types = await db.select().from(itemType).orderBy(asc(itemType.name));
+  const meltedOn = item.status === "vault" ? await meltedSince(db, item.metal ?? "", item.date) : null;
   const owed = round2((item.amt ?? 0) - (item.paidAmt ?? 0));
   // Phuli is low-purity gold, so it can become a gold piece.
   const fits = types.filter((type) => type.metal === (item.metal === "Silver" ? "Silver" : "Gold"));
@@ -38,7 +40,7 @@ export default async function OldItemPage({ params }: { params: Promise<{ id: st
     <div className="space-y-6">
       <PageHeader
         back={{ href: "/old-gold", label: "Old Gold" }}
-        title={<>{item.metal} · {grams(item.weight)} <StatusBadge tone={item.status === "vault" ? "amber" : "zinc"}>{item.status}</StatusBadge></>}
+        title={<>{item.metal} · {grams(item.weight)}{item.status !== "vault" && <> <StatusBadge tone="zinc">{item.status}</StatusBadge></>}</>}
         subtitle={`From ${row.customerName ?? "unknown"} on ${dateOnly(item.date)}`}
       />
 
@@ -58,6 +60,7 @@ export default async function OldItemPage({ params }: { params: Promise<{ id: st
           {payments.map((payment) => (
             <li key={payment.id} className="text-fg-2">{dateTime(payment.date)} · paid {inr(payment.amt)} by {payment.mode}</li>
           ))}
+          {meltedOn && <li>Old {item.metal?.toLowerCase()} was melted on {dateOnly(meltedOn)}, after this was bought, so it cannot be refurbished.</li>}
           {item.status === "returned" && <li>Given back to the customer on {dateOnly(item.processedDate)}, when that sale bill was cancelled.</li>}
           {item.status === "melted" && <li>Melted into langdi on {dateOnly(item.processedDate)} (see <Link href="/metal" className={linkClass}>Metal &amp; Langdi</Link>).</li>}
           {item.status === "refurbished" && <li>Refurbished on {dateOnly(item.processedDate)}{piece && <> and added to stock as a <Link href={`/inventory/${piece.id}`} className={linkClass}>piece</Link></>}.</li>}
@@ -75,18 +78,8 @@ export default async function OldItemPage({ params }: { params: Promise<{ id: st
           </Card>
         )}
 
-        {item.status === "vault" && (
-          <Card title="Melt" hint="Becomes langdi. This cannot be undone.">
-            <ActionForm action={meltOldItem.bind(null, id)} submitLabel="Melt">
-              <Grams label="Melted weight (g)" name="weight" defaultValue={item.weight ?? undefined} required />
-              <Percent label="Estimated purity (%)" name="estPurity" min="0.001" defaultValue={item.melting ?? undefined} required />
-              <DateField />
-            </ActionForm>
-          </Card>
-        )}
-
-        {item.status === "vault" && (
-          <Card title="Refurbish into stock" hint="Describe the finished piece; it gets its own label.">
+        {item.status === "vault" && !meltedOn && (
+          <Card title="Refurbish into stock" hint="Describe the finished piece; it gets its own label. This item's weight comes out of the old metal total.">
             <ActionForm action={refurbishOldItem.bind(null, id)} submitLabel="Add to stock">
               <SelectField label="Item type" name="itemType" options={fits.map((type) => ({ value: type.id, label: type.name }))} />
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">

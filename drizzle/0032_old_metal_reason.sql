@@ -1,0 +1,1 @@
+ALTER TABLE "old_metal_out" ADD COLUMN "reason" text;

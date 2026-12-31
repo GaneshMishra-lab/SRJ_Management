@@ -5,14 +5,13 @@ import { revalidatePath } from "next/cache";
 import { redirect } from "next/navigation";
 import { db } from "@/db";
 import { cashLedger } from "@/db/schema/ledger";
-import { itemStock, langdiLedger, oldItem, oldItemPayment } from "@/db/schema/sales";
+import { itemStock, langdiLedger, oldItem, oldItemPayment, oldMetalOut } from "@/db/schema/sales";
 import { getCurrentUser, logAudit, requireOwner } from "@/lib/dal";
 import { huidOf, nextLabel, resolveEntity, Tx } from "@/lib/entities";
 import { entryDate, fail, FormState, isUuid, num, text, UserError } from "@/lib/form";
 import { isCashMode, locationFor, recordCash } from "@/lib/ledger";
+import { assertOldMetalLeft, isOldMetal, lockOldMetal, meltedSince, oldMetalPools } from "@/lib/old-metal";
 import { round2, round3 } from "@/lib/pricing";
-
-const OLD_METALS = ["Gold", "Silver", "Phuli"];
 
 function revalidateOldGold(id?: string) {
   revalidatePath("/old-gold");
@@ -45,7 +44,7 @@ export async function buyOldItem(_prev: FormState, formData: FormData): Promise<
   const paid = round2(num(formData, "paid"));
   const mode = text(formData, "mode");
 
-  if (!OLD_METALS.includes(metal)) return { error: "Choose Gold, Silver or Phuli." };
+  if (!isOldMetal(metal)) return { error: "Choose Gold, Silver or Phuli." };
   if (weight <= 0) return { error: "Enter the weight." };
   if (melting <= 0 || melting > 100) return { error: "Melting must be between 0 and 100." };
   if (amt <= 0) return { error: "Enter the agreed value." };
@@ -98,44 +97,90 @@ export async function payOldItem(id: string, _prev: FormState, formData: FormDat
   return { success: "Payment recorded." };
 }
 
-async function leaveVault(tx: Tx, id: string, status: "melted" | "refurbished", date: string) {
-  const [row] = await tx.update(oldItem)
-    .set({ status, processedDate: date, updatedAt: new Date() })
-    .where(and(eq(oldItem.id, id), eq(oldItem.status, "vault")))
-    .returning();
-  if (!row) throw new UserError("This item has already been processed. Reload the page.");
-  return row;
-}
-
-export async function meltOldItem(id: string, _prev: FormState, formData: FormData): Promise<FormState> {
+// Old metal is melted by weight: whose it was does not matter. What is put in leaves the old metal;
+// what comes out (less, as some sticks to the crucible or burns off) is the langdi. With "everything"
+// ticked, whatever the books still show over what was put in is written off.
+export async function meltOldMetal(_prev: FormState, formData: FormData): Promise<FormState> {
   const user = await getCurrentUser();
+  const metal = text(formData, "metal");
   const weight = round3(num(formData, "weight"));
+  const langdi = round3(num(formData, "langdi"));
   const estPurity = round3(num(formData, "estPurity"));
-  if (!isUuid(id)) return { error: "Old item not found." };
-  if (weight <= 0) return { error: "Enter the melted weight." };
+  const everything = text(formData, "everything") === "on";
+  if (!isOldMetal(metal)) return { error: "Choose Gold, Silver or Phuli." };
+  if (weight <= 0) return { error: "Enter the weight put in to melt." };
+  if (langdi <= 0) return { error: "Enter what the langdi weighs." };
   if (estPurity <= 0 || estPurity > 100) return { error: "Estimated purity must be between 0 and 100." };
 
+  let message = "";
   try {
     const date = entryDate(formData);
     await db.transaction(async (tx) => {
-      const row = await leaveVault(tx, id, "melted", date);
+      await lockOldMetal(tx);
+      const book = (await oldMetalPools(tx))(metal).weight;
+      if (!everything && weight > book) throw new UserError(`The books show only ${book} g. If the scale really shows more, tick "This was everything".`);
+      const short = everything ? round3(book - weight) : 0;
       // Phuli is low-purity gold: it joins the gold langdi, just at a lower purity.
       const [entry] = await tx.insert(langdiLedger).values({
-        date,
-        metal: row.metal === "Silver" ? "Silver" : "Gold",
-        direction: "in", weight, pieces: 1, estPurity,
-        sourceTable: "melt", sourceId: id,
-        desc: row.metal === "Phuli" ? "Melted old phuli" : "Melted old item",
+        date, metal: metal === "Silver" ? "Silver" : "Gold", direction: "in", weight: langdi, estPurity,
+        sourceTable: "melt", desc: `Melted old ${metal.toLowerCase()} (${weight} g put in)`,
       }).returning();
-      await tx.update(oldItem).set({ langdiEntry: entry.id }).where(eq(oldItem.id, id));
-      await logAudit(tx, user.id, { tableName: "langdi_ledger", recordId: entry.id, action: "insert", newValues: entry });
+      const [out] = await tx.insert(oldMetalOut).values({ date, metal, book, melted: weight, short, langdiEntry: entry.id, createdBy: user.id }).returning();
+      await logAudit(tx, user.id, { tableName: "old_metal_out", recordId: out.id, action: "insert", newValues: { ...out, langdi } });
+      const loss = round3(weight - langdi);
+      message = `Melted into ${langdi} g of langdi${loss > 0 ? `, ${loss} g lost in melting` : ""}. ${round3(book - weight - short)} g left.${short === 0 ? "" : ` The scale showed ${Math.abs(short)} g ${short > 0 ? "less" : "more"} than the books.`}`;
     });
   } catch (error) {
     return fail(error, "Could not record the melt.");
   }
 
-  revalidateOldGold(id);
-  return { success: "Melted into langdi." };
+  revalidateOldGold();
+  return { success: message };
+}
+
+// The metal weighed without melting it: the books are set to the scale and the difference is kept.
+export async function weighOldMetal(_prev: FormState, formData: FormData): Promise<FormState> {
+  const user = await getCurrentUser();
+  const metal = text(formData, "metal");
+  const weight = round3(num(formData, "weight"));
+  if (!isOldMetal(metal)) return { error: "Choose Gold, Silver or Phuli." };
+  if (text(formData, "weight") === "" || weight < 0) return { error: "Enter what the scale shows." };
+  const reason = text(formData, "reason");
+  if (reason !== "check" && reason !== "cleaning") return { error: "Choose why it is being weighed." };
+  const cleaning = reason === "cleaning";
+
+  let short = 0;
+  try {
+    const date = entryDate(formData);
+    await db.transaction(async (tx) => {
+      await lockOldMetal(tx);
+      const book = (await oldMetalPools(tx))(metal).weight;
+      short = round3(book - weight);
+      if (cleaning && short <= 0) throw new UserError(`Removing stones or meenakari takes weight off, but the books show only ${book} g. Save it as a weight check.`);
+      const [out] = await tx.insert(oldMetalOut).values({ date, metal, book, melted: 0, short, reason, createdBy: user.id }).returning();
+      await logAudit(tx, user.id, { tableName: "old_metal_out", recordId: out.id, action: "insert", newValues: out });
+    });
+  } catch (error) {
+    return fail(error, "Could not save the weighing.");
+  }
+
+  revalidateOldGold();
+  if (cleaning) return { success: `Saved: ${short} g taken off as stones / meenakari.` };
+  return { success: short === 0 ? "Weighed: it matches the books." : `Saved: ${Math.abs(short)} g ${short > 0 ? "short" : "over"}.` };
+}
+
+// An item taken out of the old metal to be worked on: its weight leaves the total.
+async function takeForRefurbishing(tx: Tx, id: string, date: string) {
+  const [row] = await tx.update(oldItem)
+    .set({ status: "refurbished", processedDate: date, updatedAt: new Date() })
+    .where(and(eq(oldItem.id, id), eq(oldItem.status, "vault")))
+    .returning();
+  if (!row) throw new UserError("This item has already been processed. Reload the page.");
+  await lockOldMetal(tx);
+  if (await meltedSince(tx, row.metal ?? "", row.date)) {
+    throw new UserError("Old metal has been melted since this item was bought, so it can no longer be refurbished.");
+  }
+  await assertOldMetalLeft(tx);
 }
 
 // A refurbished old item becomes a stock piece, described in full at this point.
@@ -154,7 +199,7 @@ export async function refurbishOldItem(id: string, _prev: FormState, formData: F
   try {
     const date = entryDate(formData);
     await db.transaction(async (tx) => {
-      await leaveVault(tx, id, "refurbished", date);
+      await takeForRefurbishing(tx, id, date);
       const huid = await huidOf(tx, formData);
       const { label, metal } = await nextLabel(tx, itemTypeId);
       const [piece] = await tx.insert(itemStock).values({
@@ -194,6 +239,7 @@ export async function deleteOldItem(id: string): Promise<FormState> {
         await tx.delete(oldItemPayment).where(inArray(oldItemPayment.id, ids));
       }
       await tx.delete(oldItem).where(eq(oldItem.id, id));
+      await assertOldMetalLeft(tx);
       await logAudit(tx, owner.id, { tableName: "old_item", recordId: id, action: "delete", oldValues: { ...row, payments } });
     });
   } catch (error) {

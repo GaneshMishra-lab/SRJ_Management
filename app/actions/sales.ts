@@ -13,6 +13,7 @@ import { dateOnly, istDate, istTime, parseDbDate } from "@/lib/format";
 import { isCashMode, locationFor, mayCorrect, recordCash, rewriteCash } from "@/lib/ledger";
 import { round2 } from "@/lib/pricing";
 import { paySaleBill } from "@/lib/sale-payments";
+import { assertOldMetalLeft } from "@/lib/old-metal";
 import { moveAlsoPaid, parseSale, type SalePayload, unwriteSale, writeSale } from "@/lib/sale-write";
 import { assertNotReturnedFrom } from "@/lib/sale-return";
 
@@ -70,6 +71,8 @@ export async function editSale(saleId: string, payload: SalePayload, reason: str
     await db.transaction(async (tx) => {
       const undone = await unwriteSale(tx, saleId);
       const { saleBill, lines, looseLines, misc, advance, returned } = await writeSale(tx, owner.id, sale, undone.rewrite);
+      // Old metal taken off the bill, or made lighter, must not already have been melted.
+      await assertOldMetalLeft(tx);
       // Money towards earlier dues paid along with the bill moves with the bill's payment day.
       if (istDate(parseDbDate(sale.paidOn)) !== istDate(parseDbDate(undone.bill.date ?? undone.bill.createdAt))) {
         await moveAlsoPaid(tx, undone.alsoPaid, sale.paidOn);
@@ -235,6 +238,7 @@ export async function cancelSale(saleId: string, _prev: FormState, formData: For
         await tx.update(oldItem)
           .set({ status: "returned", processedDate: date, updatedAt: new Date() })
           .where(eq(oldItem.saleBill, saleId));
+        await assertOldMetalLeft(tx);
       }
 
       // The pieces come back into stock.

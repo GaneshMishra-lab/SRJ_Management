@@ -15,8 +15,9 @@ import { isUuid } from "@/lib/form";
 import { creditDaysOf, dueStatus } from "@/lib/due";
 import { dateOnly, dateTime, grams, inr, istDate, parseDbDate } from "@/lib/format";
 import { billPosition, dueText, MILLIGRAM, PAISA } from "@/lib/purchase-calc";
-import { billStandard, fineHeld, loanBalance } from "@/lib/purchase-bill";
+import { billFineStandard, billStandard, fineHeld, loanBalance } from "@/lib/purchase-bill";
 import { round3 } from "@/lib/pricing";
+import { STANDARDS } from "@/lib/standards";
 import { btn, linkClass, rowClass, stockStatus, tdClass, thClass } from "@/lib/styles";
 
 // How each kind of payment line reads. Metal lines are counted in grams, the rest in rupees.
@@ -244,7 +245,7 @@ export default async function PurchaseBillPage({ params }: { params: Promise<{ i
                     <div className="min-w-0">
                       <p className="text-sm text-fg">
                         {PAID_BY[payment.mode ?? ""] ?? payment.mode}
-                        {payment.mode === "fine" || payment.mode === "fine_balance"
+                        {payment.mode === "fine" || payment.mode === "fine_balance" || payment.mode === "langdi"
                           ? <span className="text-fg-3"> · {grams(payment.fineWeight)} of {payment.standard}</span>
                           : null}
                       </p>
@@ -309,13 +310,14 @@ export default async function PurchaseBillPage({ params }: { params: Promise<{ i
         )}
 
         {at.gramsLeft > MILLIGRAM && (
-          <Card title="Pay in langdi" hint="(weight − deduction) × (tested purity − agreed cut), counted in this bill's standard. E.g. tested 76.2 with a 0.1 cut is valued at 76.1.">
+          <Card title="Pay in langdi" hint="Fine = (weight − deduction) × (tested purity − agreed cut) ÷ standard. E.g. tested 76.2 with a 0.1 cut is valued at 76.1.">
             <ActionForm action={addBillLangdiPayment.bind(null, id)} submitLabel="Record langdi payment">
               <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
                 <Field label="Langdi weight (g)" name="weight" type="number" step="0.001" min="0.001" required />
                 <Field label="Deduction (g)" name="deduction" type="number" step="0.001" min="0" defaultValue="0" />
                 <Field label="Tested purity (%)" name="testedPurity" type="number" step="0.001" min="0" max="100" required />
                 <Field label="Purity cut (%)" name="purityCut" type="number" step="0.001" min="0" max="100" defaultValue="0" />
+                <SelectField label="Standard" name="standard" options={[...STANDARDS]} defaultValue={billFineStandard(b)} />
               </div>
               <DateField />
             </ActionForm>

@@ -664,14 +664,17 @@ export async function addBillFinePayment(billId: string, _prev: FormState, formD
   return { success: fineDone(excess, "Fine payment") };
 }
 
-// Pay a supplier in langdi, valued as fine in the bill's standard.
+// Pay a supplier in langdi. It is converted to fine of the standard chosen on the form, and that
+// fine is then counted as the bill's fine is.
 export async function addBillLangdiPayment(billId: string, _prev: FormState, formData: FormData): Promise<FormState> {
   const user = await getCurrentUser();
   const weight = round3(num(formData, "weight"));
   const testedPurity = round3(num(formData, "testedPurity"));
   const deduction = round3(num(formData, "deduction"));
+  const standard = text(formData, "standard");
   if (!isUuid(billId)) return { error: "Bill not found." };
   if (weight <= 0) return { error: "Enter the langdi weight given." };
+  if (!isStandard(standard)) return { error: "Choose the standard to convert the langdi to." };
   if (testedPurity <= 0 || testedPurity > 100) return { error: "Tested purity must be between 0 and 100." };
   if (deduction < 0 || deduction >= weight) return { error: "Refining deduction must be less than the weight." };
   const cutOrError = purityCutOf(formData.get("purityCut"), testedPurity);
@@ -685,9 +688,9 @@ export async function addBillLangdiPayment(billId: string, _prev: FormState, for
     await db.transaction(async (tx) => {
       const [current] = await tx.select({ standard: bill.standard, finePure: bill.finePure }).from(bill).where(eq(bill.id, billId));
       if (!current) throw new UserError("Bill not found.");
-      const standard = billFineStandard(current);
       const fine = langdiToFine(weight, agreed, deduction, standard);
-      const done = await creditFine(tx, billId, fine, { date, mode: "langdi", fineWeight: fine, standard });
+      const credit = round3(convertStandard(fine, standard, billFineStandard(current)));
+      const done = await creditFine(tx, billId, credit, { date, mode: "langdi", fineWeight: fine, standard });
       excess = done.excess;
       await tx.insert(langdiLedger).values({
         date, metal: done.row.metal ?? "Gold", direction: "out", weight, testedPurity, purityCut: cut || null,

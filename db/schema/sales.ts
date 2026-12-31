@@ -16,7 +16,7 @@ import {
 } from "./shared";
 import { sql } from "drizzle-orm";
 
-import { entity, miscItem } from "./entities";
+import { entity, miscItem, users } from "./entities";
 import { bc } from "./finance";
 
 export const bill = pgTable("bill", {
@@ -224,6 +224,20 @@ export const oldItem = pgTable("old_item", {
   status: text("status"), // vault, melted, refurbished, returned (its sale bill was cancelled)
   processedDate: timestamp("processed_date", { mode: "string" }),
   langdiEntry: uuid("langdi_entry").references(() => langdiLedger.id),
+});
+
+// Old metal is kept as one weight per metal. Each melt and each weighing writes what left it.
+export const oldMetalOut = pgTable("old_metal_out", {
+  ...auditTimestamps(),
+  id: uuid("id").defaultRandom().primaryKey(),
+  date: timestamp("date", { mode: "string" }).notNull(),
+  metal: text("metal").notNull(), // Gold, Silver, Phuli
+  book: grams("book").notNull(), // on the books just before
+  melted: grams("melted").notNull(), // 0 for a weighing
+  short: grams("short").notNull(), // lost from the books without melting; negative when the scale showed more
+  langdiEntry: uuid("langdi_entry").references(() => langdiLedger.id),
+  reason: text("reason"), // of a weighing: "cleaning" when stones or meenakari were taken off
+  createdBy: integer("created_by").references(() => users.id),
 });
 
 export const oldItemPayment = pgTable("old_item_payment", {
