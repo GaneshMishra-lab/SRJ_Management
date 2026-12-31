@@ -6,7 +6,7 @@ import { entity, miscItem } from "@/db/schema/entities";
 import { bc, bcPayment, lend, lendEntry, loan, loanEntry } from "@/db/schema/finance";
 import { cashLedger, expense, miscTrade, miscTradePayment } from "@/db/schema/ledger";
 import {
-  bill, billPayment, fineTrade, goldLoan, goldLoanPayment, itemOrder, itemOrderPayment, itemRepairing, itemRepairingPayment,
+  bill, billPayment, fineTrade, goldLoan, goldLoanPayment, itemOrder, itemOrderPayment, itemRepairing, itemRepairingPayment, karigarEntry,
   itemSale, itemSaleBill, itemSaleDetails, itemSaleMisc, itemStock, itemType, langdiLedger, oldItem, oldItemPayment, saleReturn, supplierReturn, supplierReturnSettlement, supplierReturnUse,
 } from "@/db/schema/sales";
 import { istDate, istDayRange, parseDbDate } from "@/lib/format";
@@ -236,6 +236,17 @@ const lookups: Record<string, (ids: string[], day: string) => Promise<Found>> = 
       .leftJoin(entity, eq(itemRepairing.customer, entity.id))
       .where(inArray(itemRepairingPayment.id, ids));
     return found(rows, (row) => ({ kind: "repair", party: row.party, note: row.desc, href: `/repairs/${row.repair}` }));
+  },
+  karigar_entry: async (ids) => {
+    const rows = await db
+      .select({ id: karigarEntry.id, karigar: karigarEntry.karigar, type: karigarEntry.type, metal: karigarEntry.metal, weight: karigarEntry.weight, party: entity.name })
+      .from(karigarEntry)
+      .leftJoin(entity, eq(karigarEntry.karigar, entity.id))
+      .where(inArray(karigarEntry.id, ids));
+    return found(rows, (row) => ({
+      kind: "karigar", party: row.party, weight: row.type === "metal_cash" ? row.weight : null,
+      note: row.type === "metal_cash" ? row.metal : "labour", href: `/repairs/karigar/${row.karigar}`,
+    }));
   },
   bill_payment: async (ids) => {
     const rows = await db

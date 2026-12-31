@@ -39,7 +39,7 @@ export default async function Dashboard() {
       weight: sql<number>`coalesce(sum(${itemStock.netWeight}), 0)`.mapWith(Number),
     })
     .from(itemStock)
-    .where(inArray(itemStock.status, ["stock", "on_approval"]))
+    .where(inArray(itemStock.status, ["stock", "on_approval", "in_repair"]))
     .groupBy(itemStock.metal);
   const gold = stock.find((row) => row.metal === "Gold");
   const silver = stock.find((row) => row.metal === "Silver");

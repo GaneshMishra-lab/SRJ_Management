@@ -37,6 +37,7 @@ export const iconButtonClass = "grid h-9 w-9 shrink-0 place-items-center rounded
 export const stockStatus: Record<string, { label: string; tone: "ok" | "info" | "neutral" | "warn" }> = {
   stock: { label: "In stock", tone: "ok" },
   on_approval: { label: "On approval", tone: "info" },
+  in_repair: { label: "In repair", tone: "warn" },
   sold: { label: "Sold", tone: "neutral" },
   returned_to_supplier: { label: "Returned to supplier", tone: "neutral" },
   melted: { label: "Melted", tone: "warn" },

@@ -6,7 +6,7 @@ import { entity, miscItem, users } from "@/db/schema/entities";
 import { bc, entityBalance, lend, lendEntry, loan, loanEntry } from "@/db/schema/finance";
 import { miscTrade } from "@/db/schema/ledger";
 import { bill, fineTrade, goldLoan, itemApproval, itemOrder, itemRepairing, itemSaleBill, itemStock, itemType, oldItem, supplierReturn } from "@/db/schema/sales";
-import { Card, DataTable, DateField, Empty, Field, PageHeader, SelectField, Stats, StatusBadge } from "@/components/ui";
+import { Card, DataTable, DateField, Empty, Field, PageHeader, SelectField, Stats, StatusBadge, linkClass } from "@/components/ui";
 import { ActionForm } from "@/components/ActionForm";
 import { takeBackFineHeld } from "@/app/actions/purchases";
 import { updateBillDetails } from "@/app/actions/parties";
@@ -88,7 +88,7 @@ export default async function PartyPage({ params }: { params: Promise<{ id: stri
   const lendAccount = lendAccounts[0] && { id: lendAccounts[0].id, balance: accountBalance(lendAccounts) };
   const back = TAB_OF[person.type ?? ""] ?? TAB_OF.customer;
 
-  const sections: { key: string; title: string; hint?: string; table: React.ReactNode }[] = [];
+  const sections: { key: string; title: string; hint?: React.ReactNode; table: React.ReactNode }[] = [];
 
   if (sales.length) sections.push({
     key: "sales",
@@ -130,7 +130,9 @@ export default async function PartyPage({ params }: { params: Promise<{ id: stri
   if (repairs.length) sections.push({
     key: "repairs",
     title: "Repairs",
-    hint: repairs.some((repair) => repair.karigar === id) ? "Includes repairs sent to them as karigar." : undefined,
+    hint: repairs.some((repair) => repair.karigar === id)
+      ? <>Includes repairs sent to them as karigar. <Link href={`/repairs/karigar/${id}`} className={linkClass}>Open their karigar account</Link>.</>
+      : undefined,
     table: <DataTable
       head={["Received", "Item", "As", "Charge", "Due", "Status"]}
       right={[3, 4]}

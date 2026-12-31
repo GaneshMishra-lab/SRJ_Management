@@ -21,6 +21,8 @@ import {
   supplierReturnUse,
 } from "@/db/schema/sales";
 import { correctWeight, creditSupplierReturn, meltItem, removeReturnSettlement, returnFromApproval, returnToSupplier, settleReturnInMetal, settleReturnInMoney, sendOnApproval, setHuid, settleSupplierReturn, settleSupplierReturnFine, undoSupplierReturn } from "@/app/actions/stock";
+import { sendStockRepair } from "@/app/actions/repairs";
+import { itemRepairing } from "@/db/schema/sales";
 import { RemoveButton } from "@/components/controls";
 import { Card, DateField, Field, Grams, PageHeader, Percent, Rupees, SelectField, Stats, StatusBadge } from "@/components/ui";
 import { ActionForm } from "@/components/ActionForm";
@@ -135,6 +137,8 @@ export default async function StockPiecePage({ params }: { params: Promise<{ id:
   const s = piece.stock;
   const status = stockStatus[s.status ?? ""];
   const openApproval = approvals.find((a) => !a.approval.dateBack);
+  const [openRepair] = await db.select({ id: itemRepairing.id, desc: itemRepairing.desc }).from(itemRepairing)
+    .where(and(eq(itemRepairing.item, id), eq(itemRepairing.status, "sent for repair")));
 
   // How the bill counted its fine: pure grams, or for an older bill grams of its standard.
   const purity = piece.billFinePure ? 100 : STANDARD_PURITY[(piece.billStandard ?? "995") as Standard] ?? 99.5;
@@ -176,7 +180,7 @@ export default async function StockPiecePage({ params }: { params: Promise<{ id:
     costThenNote = `Old metal it was made from, ${grams(piece.oldWeight)} taken in`;
   }
 
-  const inShop = s.status === "stock" || s.status === "on_approval";
+  const inShop = s.status === "stock" || s.status === "on_approval" || s.status === "in_repair";
   const now = rateNow ? pieceCost(costParts, rateNow.rate) : null;
   const making = round2(costParts.netWeight * costParts.making + costParts.extraCharges);
   const costNowNote = rateNow && now
@@ -357,6 +361,20 @@ export default async function StockPiecePage({ params }: { params: Promise<{ id:
             </Card>
           )}
 
+          <Card title="Send for repair" hint="The piece stays in stock but cannot be sold until it is back.">
+            <ActionForm action={sendStockRepair.bind(null, id)} submitLabel="Send out">
+              <Field label="What to repair" name="desc" type="text" required />
+              <SelectField
+                label="Karigar"
+                name="entity"
+                defaultValue=""
+                options={[{ value: "", label: "Select..." }, ...holders.filter((holder) => holder.type === "supplier").map((holder) => ({ value: holder.id, label: holder.name ?? "Supplier" }))]}
+              />
+              <Field label="Or a new karigar" name="newName" type="text" placeholder="Name" />
+              <DateField />
+            </ActionForm>
+          </Card>
+
           <Card title="Melt" hint="The piece becomes langdi. This cannot be undone.">
             <ActionForm action={meltItem.bind(null, id)} submitLabel="Melt piece" tone="danger">
               <Grams label="Melted weight (g)" name="weight" defaultValue={s.netWeight ?? undefined} required />
@@ -365,6 +383,14 @@ export default async function StockPiecePage({ params }: { params: Promise<{ id:
             </ActionForm>
           </Card>
         </div>
+      )}
+
+      {s.status === "in_repair" && openRepair && (
+        <Card title="Out for repair">
+          <p className="text-sm text-fg-2">
+            {openRepair.desc}. <Link href={`/repairs/${openRepair.id}`} className={linkClass}>Open the repair</Link> to take it back.
+          </p>
+        </Card>
       )}
 
       {s.status === "on_approval" && (

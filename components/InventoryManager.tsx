@@ -73,7 +73,7 @@ export function InventoryManager({
     }
   };
 
-  const inShop = inventory.filter((item) => item.status === "stock" || item.status === "on_approval");
+  const inShop = inventory.filter((item) => item.status === "stock" || item.status === "on_approval" || item.status === "in_repair");
   const getStockForType = (typeId: string) => {
     return inShop.filter((item) => item.itemTypeId === typeId);
   };

@@ -23,7 +23,7 @@ export const labelled: CheckSource = {
   kind: "labelled",
   label: "Labelled",
   unit: "pieces",
-  awayLabel: "On approval",
+  awayLabel: "On approval / repair",
 
   async book(executor, metal, day, since) {
     const end = istDayRange(day).end;
@@ -38,7 +38,9 @@ export const labelled: CheckSource = {
         ${window(1)} as added,
         ${window(-1)} as removed,
         (select count(*) from item_approval a join item_stock s on s.id = a.item
-          where s.item_type = t.id and a.date_out < ${end} and (a.date_back is null or a.date_back >= ${end})) as away
+          where s.item_type = t.id and a.date_out < ${end} and (a.date_back is null or a.date_back >= ${end}))
+        + (select count(*) from item_repairing r join item_stock s on s.id = r.item
+          where s.item_type = t.id and r.sent_date < ${end} and (r.returned_date is null or r.returned_date >= ${end})) as away
       from item_type t
       left join (${moves}) m on m.item_type = t.id
       where t.metal = ${metal} and not t.loose
@@ -61,8 +63,8 @@ export const labelled: CheckSource = {
       .select({ id: itemStock.id, subjectId: itemStock.itemType, label: itemStock.label, weight: itemStock.grossWeight, status: itemStock.status })
       .from(itemStock)
       .innerJoin(itemType, eq(itemStock.itemType, itemType.id))
-      .where(and(eq(itemType.metal, metal), inArray(itemStock.status, ["stock", "on_approval"])))
+      .where(and(eq(itemType.metal, metal), inArray(itemStock.status, ["stock", "on_approval", "in_repair"])))
       .orderBy(asc(itemStock.label));
-    return rows.map(({ status, subjectId, ...row }) => ({ ...row, subjectId: subjectId ?? "", away: status === "on_approval" }));
+    return rows.map(({ status, subjectId, ...row }) => ({ ...row, subjectId: subjectId ?? "", away: status !== "stock" }));
   },
 };

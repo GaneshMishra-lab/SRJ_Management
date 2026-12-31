@@ -18,6 +18,7 @@ export type SearchablePiece = {
 const statusWords: Record<string, string> = {
   stock: "in stock",
   on_approval: "on approval",
+  in_repair: "in repair",
   sold: "sold",
   returned_to_supplier: "returned to supplier",
   melted: "melted",
@@ -41,7 +42,7 @@ export function searchPieces<T extends SearchablePiece>(pieces: T[], query: stri
   const words = query.toLowerCase().split(/\s+/).filter(Boolean);
   if (words.length === 0) return [];
   const labels = words.map((word) => /^#?(\d+)$/.exec(word)?.[1]).filter(Boolean).map(Number);
-  const inShop = (piece: T) => (piece.status === "stock" || piece.status === "on_approval" ? 0 : 1);
+  const inShop = (piece: T) => (["stock", "on_approval", "in_repair"].includes(piece.status ?? "") ? 0 : 1);
   const exact = (piece: T) => (piece.label != null && labels.includes(piece.label) ? 0 : 1);
   return pieces
     .filter((piece) => words.every((word) => wordMatches(word, piece)))

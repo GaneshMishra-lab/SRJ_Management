@@ -46,6 +46,7 @@ export const KINDS: Kind[] = [
   ...byMetal("sale_return", "ग्राहकाकडून परत आलेला माल", "Piece returned by a customer", (metal) => debit(`${metal} Purchase`)),
   ...byMetal("old", "जुने सोने / चांदी खरेदी", "Old metal bought", () => debit("Bhangare Pethe")),
   { key: "misc_purchase", labelMr: "इतर वस्तू खरेदी", labelEn: "Misc item bought", head: debit("Traders / Suppliers") },
+  { key: "karigar", labelMr: "कारागिराचे पैसे", labelEn: "Karigar payment", head: debit("Traders / Suppliers") },
   { key: "expense", labelMr: "खर्च", labelEn: "Expense", head: debit("Expenses") },
   { key: "girvi_given", labelMr: "गिरवी दिली", labelEn: "Gold loan given", head: debit("Girvi (Pledge)") },
   { key: "loan_given", labelMr: "उधारी दिली", labelEn: "Loan given", head: debit("Udhari (Credit)") },

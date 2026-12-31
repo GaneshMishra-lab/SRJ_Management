@@ -500,6 +500,8 @@ export const itemRepairing = pgTable("item_repairing", {
   receivedWeight: grams("received_weight"),
   status: text("status"), // taken, sent for repair, repaired, returned
   karigar: uuid("karigar").references(() => entity.id),
+  // Set when the piece repaired is the shop's own, from stock; there is no customer then.
+  item: uuid("item").references(() => itemStock.id),
   sentDate: timestamp("sent_date", { mode: "string" }),
   doneDate: timestamp("done_date", { mode: "string" }),
   returnedDate: timestamp("returned_date", { mode: "string" }),
@@ -516,6 +518,30 @@ export const itemRepairingPayment = pgTable("item_repairing_payment", {
   amt: rupees("amt"),
   mode: text("mode"),
   returnBill: uuid("return_bill").references(() => itemSaleBill.id), // for mode return: as on item_sale_details
+});
+
+// The running account with a karigar: metal in grams and labour in rupees, settled later. `fine`
+// (in `standard`) and `labour` are signed: plus is what the shop owes more, minus what it gave.
+export const karigarEntry = pgTable("karigar_entry", {
+  ...auditTimestamps(),
+  id: uuid("id").defaultRandom().primaryKey(),
+  date: timestamp("date", { mode: "string" }).notNull(),
+  karigar: uuid("karigar").notNull().references(() => entity.id),
+  repair: uuid("repair").references(() => itemRepairing.id),
+  type: text("type").notNull(), // job, fine, langdi, metal_cash, labour_cash, opening
+  metal: text("metal"),
+  weight: grams("weight"), // job: metal used; otherwise the metal given
+  melting: pct("melting"), // job: agreed melting
+  wastage: pct("wastage"), // job
+  standard: text("standard"), // 995, 999, 100
+  fine: grams("fine").notNull().default(0),
+  labour: rupees("labour").notNull().default(0),
+  making: rupees("making"), // job: per gram
+  extra: rupees("extra"), // job
+  rate: rupees("rate"), // metal_cash: per gram of `standard`
+  amt: rupees("amt"), // cash paid
+  mode: text("mode"), // cash, online
+  note: text("note"),
 });
 
 export const fineTrade = pgTable("fine_trade", {

@@ -21,7 +21,8 @@ export default async function RepairsPage() {
 
   return (
     <div className="space-y-6">
-      <PageHeader title="Repairs" subtitle="Customer items taken in for repair, with weights recorded both ways.">
+      <PageHeader title="Repairs" subtitle="Customer items and shop pieces in for repair, with weights recorded both ways.">
+        <Link href="/repairs/karigar" className={btn("secondary")}>Karigar accounts</Link>
         <Link href="/repairs/new" className={btn()}>
           <Plus className="h-4 w-4" aria-hidden="true" />
           Take in repair
@@ -34,11 +35,11 @@ export default async function RepairsPage() {
         empty="No repairs yet."
         rows={repairs.map(({ repair, customerName }) => [
           <Link key="d" href={`/repairs/${repair.id}`} className={linkClass}>{dateOnly(repair.receivedDate)}</Link>,
-          <span key="c" className="font-medium text-fg">{customerName ?? "Unknown"}</span>,
+          <span key="c" className="font-medium text-fg">{repair.item ? "Shop stock" : customerName ?? "Unknown"}</span>,
           repair.desc,
           grams(repair.receivedWeight),
-          inr(repair.amt),
-          inr((repair.amt ?? 0) - (repair.paidAmt ?? 0)),
+          repair.item ? "-" : inr(repair.amt),
+          repair.item ? "-" : inr((repair.amt ?? 0) - (repair.paidAmt ?? 0)),
           <StatusBadge key="s" tone={repair.status === "returned" ? "emerald" : repair.status === "repaired" ? "blue" : "amber"}>{repair.status}</StatusBadge>,
         ])}
       />
