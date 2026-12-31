@@ -2,14 +2,15 @@
 
 import { and, eq, inArray, isNull, sql } from "drizzle-orm";
 import { revalidatePath } from "next/cache";
+import { redirect } from "next/navigation";
 import { db } from "@/db";
 import { lendEntry } from "@/db/schema/finance";
 import { itemOrder, itemSale, itemSaleBill, itemSaleDetails, itemStock, oldItem, saleReturn } from "@/db/schema/sales";
 import { recordLoose } from "@/lib/loose";
 import { getCurrentUser, logAudit, requireOwner } from "@/lib/dal";
 import { entryDate, fail, FormState, isUuid, num, text, UserError } from "@/lib/form";
-import { dateOnly, istDate, parseDbDate } from "@/lib/format";
-import { isCashMode, locationFor, recordCash } from "@/lib/ledger";
+import { dateOnly, istDate, istTime, parseDbDate } from "@/lib/format";
+import { isCashMode, locationFor, mayCorrect, recordCash, rewriteCash } from "@/lib/ledger";
 import { round2 } from "@/lib/pricing";
 import { paySaleBill } from "@/lib/sale-payments";
 import { moveAlsoPaid, parseSale, type SalePayload, unwriteSale, writeSale } from "@/lib/sale-write";
@@ -154,6 +155,48 @@ export async function addSalePayment(saleId: string, _prev: FormState, formData:
   revalidateSales();
   revalidatePath(`/sales/${saleId}`);
   return { success: "Payment recorded." };
+}
+
+// Moves one cash or online payment on a bill to the day (and time) it was really received, with
+// its cash ledger entry, so the day book of both days reads as if it had been typed right.
+// Today's payments anyone may move; an earlier day is the owner's.
+export async function moveSalePayment(saleId: string, paymentId: string, _prev: FormState, formData: FormData): Promise<FormState> {
+  const user = await getCurrentUser();
+  if (!isUuid(saleId) || !isUuid(paymentId)) return { error: "Payment not found." };
+
+  try {
+    await db.transaction(async (tx) => {
+      const [bill] = await tx.select().from(itemSaleBill).where(eq(itemSaleBill.id, saleId)).for("update");
+      if (!bill) throw new UserError("Sale bill not found.");
+      if (bill.cancelledAt) throw new UserError("This bill is cancelled. Its payments can no longer be moved.");
+
+      const [payment] = await tx.select().from(itemSaleDetails)
+        .where(and(eq(itemSaleDetails.id, paymentId), eq(itemSaleDetails.sale, saleId))).for("update");
+      if (!payment) throw new UserError("Payment not found.");
+      if (!isCashMode(payment.mode ?? "")) throw new UserError("Only cash and online payments can be moved.");
+
+      // Left as shown, the payment keeps its exact moment.
+      const was = payment.date ? parseDbDate(payment.date) : null;
+      const clock = text(formData, "time");
+      const unchanged = was && text(formData, "date") === istDate(was) && (!clock || clock === istTime(was).slice(0, 5));
+      if (unchanged) return;
+      const date = entryDate(formData);
+      if (bill.date && istDate(parseDbDate(date)) < istDate(parseDbDate(bill.date))) {
+        throw new UserError("The payment date cannot be before the bill date.");
+      }
+      if (!mayCorrect(user.role, payment.date, date)) throw new UserError("Only the owner can move a payment of an earlier day, or to an earlier day.");
+
+      const [row] = await tx.update(itemSaleDetails).set({ date, updatedAt: new Date() }).where(eq(itemSaleDetails.id, paymentId)).returning();
+      await rewriteCash(tx, "item_sale_details", paymentId, { date });
+      await logAudit(tx, user.id, { tableName: "item_sale_details", recordId: paymentId, action: "update", oldValues: { date: payment.date }, newValues: { date: row.date } });
+    });
+  } catch (error) {
+    return fail(error, "Could not move the payment.");
+  }
+
+  revalidateSales();
+  revalidatePath(`/sales/${saleId}`);
+  redirect(`/sales/${saleId}`);
 }
 
 // Cancel a bill without erasing it. The bill and its payments stay as they were entered; money

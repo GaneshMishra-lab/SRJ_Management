@@ -1,5 +1,6 @@
 import Link from "next/link";
 import { notFound } from "next/navigation";
+import { Pencil } from "lucide-react";
 import { and, asc, eq, ne, sql } from "drizzle-orm";
 import { db } from "@/db";
 import { entity, miscItem } from "@/db/schema/entities";
@@ -14,8 +15,9 @@ import { getCurrentUser } from "@/lib/dal";
 import { isUuid } from "@/lib/form";
 import { billNoLabel } from "@/lib/bill-number";
 import { dateOnly, dateTime, grams, inr, istDate, parseDbDate } from "@/lib/format";
+import { isCashMode, mayCorrect } from "@/lib/ledger";
 import { round2 } from "@/lib/pricing";
-import { btn, linkClass, rowClass, tdClass, thClass } from "@/lib/styles";
+import { btn, iconButtonClass, linkClass, rowClass, tdClass, thClass } from "@/lib/styles";
 
 export default async function SaleBillPage({ params }: { params: Promise<{ id: string }> }) {
   const user = await getCurrentUser();
@@ -295,7 +297,14 @@ export default async function SaleBillPage({ params }: { params: Promise<{ id: s
                           : <p className="text-sm text-fg capitalize">{payment.mode?.replace("_", " ")}</p>}
                     <p className="text-[13px] text-fg-3">{dateTime(payment.date)}</p>
                   </div>
-                  <span className="shrink-0 text-sm text-fg tabular-nums">{inr(payment.amtPaid)}</span>
+                  <span className="inline-flex shrink-0 items-center gap-1">
+                    <span className="text-sm text-fg tabular-nums">{inr(payment.amtPaid)}</span>
+                    {!cancelled && isCashMode(payment.mode ?? "") && mayCorrect(user.role, payment.date) && (
+                      <Link href={`/sales/${id}/payment/${payment.id}`} aria-label="Change the date of this payment" title="Change the date of this payment" className={`-my-2 ${iconButtonClass} hover:text-fg`}>
+                        <Pencil className="h-4 w-4" aria-hidden="true" />
+                      </Link>
+                    )}
+                  </span>
                 </li>
               ))}
             </ul>
